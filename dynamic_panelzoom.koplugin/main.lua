@@ -15,6 +15,7 @@ local DataStorage = require("datastorage")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Event = require("ui/event")
 local Blitbuffer = require("ffi/blitbuffer")
+local GutterIntegration = require("gutter_integration")
 
 local USER_SETTINGS = {
     reading_direction_override = "ltr", -- User override for reading direction (rtl/ltr)
@@ -35,6 +36,12 @@ local USER_SETTINGS = {
     refresh_type_flash_ui = false, -- Flash UI refresh Type (slower)
     refresh_type_full = false, -- Full refresh type (slowest)
     progress_tap_enabled = false, -- Shows a tooltip with the current book progress
+    experimental_gutter_detection_enabled = false, -- Detect panels by their gutters (gutter_panel_detector.lua)
+    gutter_debug_overlay_enabled = false, -- Show the detected panels on the full page after each analysis
+    gutter_save_debug_images = false, -- Save each analysed page as debug_page_<n>.png in the plugin folder
+    gutter_sensitivity = "normal", -- low / normal / high: how readily panels are split when art crosses a gutter
+    gutter_resolution = "balanced", -- fast / balanced / precise: analysis size of the page
+    gutter_fallback_enabled = true, -- Try the classic detector when the gutter detector finds 1 panel or fewer
 }
 
 local PanelZoomIntegration = WidgetContainer:extend{
@@ -138,6 +145,10 @@ function PanelZoomIntegration:invalidatePanelCache()
 end
 
 function PanelZoomIntegration:init()
+    -- Per-instance tables: the defaults in the class table are shared by every instance,
+    -- so without this a reopened book would read panels cached by an earlier instance.
+    self._panel_cache = {}
+    self.current_panels = {}
     self:loadSavedSettings()
 
     -- Auto-detect JSON and integrate with Panel Zoom when document is opened
@@ -805,6 +816,7 @@ function PanelZoomIntegration:onIntegratedPanelZoom(arg, ges)
         self:importToggleZoomPanels()
     else
         logger.info(string.format("DynamicPanelZoom: Using cached panels for page %d", current_page))
+        self:maybeShowPanelDebugOverlay(current_page)
     end
 
     if #self.current_panels > 0 then
@@ -824,21 +836,26 @@ function PanelZoomIntegration:importToggleZoomPanels()
     
     local page_idx = self:getSafePageNumber()
     local reading_dir = self:getEffectiveReadingDirection()
-    
-    -- The cache key must now include reading_dir, otherwise flipping direction
-    -- uses the old cached layout where panel 1 meant LTR/top-left instead of RTL/top-right.
+    -- The cache key includes the reading direction and every setting that changes detection,
+    -- so a cached layout is never reused for different settings.
+    local cache_key = self:_detectionCacheKey()
+
     if not self._panel_cache[doc_path] then self._panel_cache[doc_path] = {} end
-    if not self._panel_cache[doc_path][reading_dir] then self._panel_cache[doc_path][reading_dir] = {} end
-    
-    -- Check if we already have panels for this page cached in memory FOR THIS READING DIR
-    if self._panel_cache[doc_path][reading_dir][page_idx] then
+    if not self._panel_cache[doc_path][cache_key] then self._panel_cache[doc_path][cache_key] = {} end
+
+    -- Check if we already have panels for this page cached in memory for these settings
+    if self._panel_cache[doc_path][cache_key][page_idx] then
         logger.info(string.format("DynamicPanelZoom: Using cached %s panels for page %d", reading_dir, page_idx))
-        self.current_panels = self._panel_cache[doc_path][reading_dir][page_idx]
+        self.current_panels = self._panel_cache[doc_path][cache_key][page_idx]
+        self:maybeShowPanelDebugOverlay(page_idx)
         return
     end
     
     logger.info(string.format("DynamicPanelZoom: Analyzing page %d for %s panels dynamically", page_idx, reading_dir))
-    if self.experimental_panel_sorting_enabled then
+    self._last_detection_info = nil
+    if self.experimental_gutter_detection_enabled then
+        self.current_panels = self:analyzePageForPanelsGutter(page_idx)
+    elseif self.experimental_panel_sorting_enabled then
         self.current_panels = self:analyzePageForPanelsExperimental(page_idx)
     else
         self.current_panels = self:analyzePageForPanels(page_idx)
@@ -853,7 +870,62 @@ function PanelZoomIntegration:importToggleZoomPanels()
     end
 
     -- Cache it for this document and page and direction
-    self._panel_cache[doc_path][reading_dir][page_idx] = self.current_panels
+    self._panel_cache[doc_path][cache_key][page_idx] = self.current_panels
+    -- Keep the detection info with its panel list, so cached pages can show it too.
+    -- Weak keys: entries vanish when the panel cache drops the list.
+    self._detection_info_by_panels = self._detection_info_by_panels or setmetatable({}, { __mode = "k" })
+    if self._last_detection_info then
+        self._detection_info_by_panels[self.current_panels] = self._last_detection_info
+    end
+
+    self:maybeShowPanelDebugOverlay(page_idx)
+end
+
+-- Shows the debug overlay for the current page's panels, whether they were just
+-- detected or came from the cache.
+function PanelZoomIntegration:maybeShowPanelDebugOverlay(pageno)
+    if not (self.experimental_gutter_detection_enabled and self.gutter_debug_overlay_enabled) then return end
+    local info = self._detection_info_by_panels and self._detection_info_by_panels[self.current_panels]
+    if info then
+        info.cached = info.shown_once or nil
+        info.shown_once = true
+    end
+    self:showPanelDebugOverlay(pageno, self.current_panels, info)
+end
+
+-- Cache key for detected panels: reading direction plus every setting that changes detection
+function PanelZoomIntegration:_detectionCacheKey()
+    return table.concat({
+        self:getEffectiveReadingDirection(),
+        self.experimental_gutter_detection_enabled and "gutter" or "classic",
+        tostring(self.gutter_sensitivity),
+        tostring(self.gutter_resolution),
+        tostring(self.gutter_fallback_enabled),
+        tostring(self.experimental_panel_sorting_enabled),
+        tostring(self.yonkoma_mode_enabled),
+        tostring(self.display_full_page_before),
+        tostring(self.display_full_page_after),
+    }, "|")
+end
+
+-- Shows the detected panels on the full page. Scheduled on the next tick so it opens
+-- above the panel viewer, which is shown right after the panels are imported.
+function PanelZoomIntegration:showPanelDebugOverlay(pageno, panels, info)
+    local document = self.ui.document
+    UIManager:nextTick(function()
+        local ok, err = pcall(function()
+            local PanelDebugOverlay = require("panel_debug_overlay")
+            UIManager:show(PanelDebugOverlay:new{
+                document = document,
+                pageno = pageno,
+                panels = panels,
+                info = info,
+            }, "full")
+        end)
+        if not ok then
+            logger.warn("DynamicPanelZoom: Could not show the panel debug overlay: " .. tostring(err))
+        end
+    end)
 end
 
 -- Splits panels wherever there is an empty gap (gutter) that no panel crosses.
@@ -1157,6 +1229,58 @@ function PanelZoomIntegration:analyzePageForPanels(pageno)
         end
     end
     
+    return panels
+end
+
+-- Experimental: detect panels from the gutters (see gutter_panel_detector.lua).
+-- Falls back to the classic detector if it fails, finds nothing, or (when enabled)
+-- finds only one panel while the classic detector finds more.
+function PanelZoomIntegration:analyzePageForPanelsGutter(pageno)
+    if not self.ui.document then return {} end
+
+    local function countRealPanels(panels)
+        local n = 0
+        for _, p in ipairs(panels) do
+            if not (p.x <= 0.001 and p.y <= 0.001 and p.w >= 0.999 and p.h >= 0.999) then n = n + 1 end
+        end
+        return n
+    end
+
+    -- Detection and the use / full page / classic decision live in gutter_integration.lua
+    local boxes, info, verdict = GutterIntegration.detect(self.ui.document, pageno,
+        GutterIntegration.options(self, self.path), self.gutter_fallback_enabled, removeDuplicatePanels)
+
+    if verdict == "full_page" then
+        self._last_detection_info = info
+        return {}
+    end
+
+    if verdict == "try_classic" then
+        local classic = self:analyzePageForPanels(pageno)
+        if #boxes == 0 or countRealPanels(classic) > #boxes then
+            logger.info(string.format("DynamicPanelZoom (Gutter): using the classic detector (%d vs %d panels)",
+                countRealPanels(classic), #boxes))
+            info.detector = "classic fallback"
+            self._last_detection_info = info
+            return classic
+        end
+    end
+
+    local panels = self:sortPanelsByReadingOrder(boxes)
+    for i, p in ipairs(panels) do
+        logger.info(string.format("  Gutter panel %d: x=%.3f, y=%.3f, w=%.3f, h=%.3f", i, p.x, p.y, p.w, p.h))
+    end
+
+    if #panels > 1 then
+        if self.display_full_page_before then
+            table.insert(panels, 1, { x = 0, y = 0, w = 1, h = 1 })
+        end
+        if self.display_full_page_after then
+            table.insert(panels, { x = 0, y = 0, w = 1, h = 1 })
+        end
+    end
+
+    self._last_detection_info = info
     return panels
 end
 
@@ -2291,6 +2415,23 @@ Full Refresh - Slowest: The strongest screen clear. Eliminates ghosting complete
                             logger.info("DynamicPanelZoom: Yonkoma mode set to " .. tostring(self.yonkoma_mode_enabled))
                             self:invalidatePanelCache()
                             self:savePluginSettings()
+                        end,
+                    },
+                    {
+                        text = _("Gutter-based panel detection"),
+                        checked_func = function() return self.experimental_gutter_detection_enabled end,
+                        callback = function()
+                            self.experimental_gutter_detection_enabled = not self.experimental_gutter_detection_enabled
+                            logger.info("DynamicPanelZoom: Gutter detection set to " .. tostring(self.experimental_gutter_detection_enabled))
+                            self:invalidatePanelCache()
+                            self:savePluginSettings()
+                        end,
+                    },
+                    {
+                        text = _("Gutter detection options"),
+                        enabled_func = function() return self.experimental_gutter_detection_enabled end,
+                        sub_item_table_func = function()
+                            return GutterIntegration.menu(self)
                         end,
                     },
                 },
