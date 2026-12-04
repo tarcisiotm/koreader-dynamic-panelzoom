@@ -11,6 +11,7 @@ A fork of [koreader-dynamic-panelzoom](https://github.com/JorgeTheFox/koreader-d
 - Configurable full page refresh options (based on the excellent work by [darkpf](https://github.com/darkpf/koreader-dynamic-panel-plus/) in their fork)
 - Tap zone in the top-right corner to show reading progress (toggleable in settings)
 - Experimental: Yonkoma (4koma) layout: reads each column top to bottom, right column first in RTL. To use: Experimental features -> Yonkoma (4koma) layout
+- Experimental: gutter-based panel detection, for pages the classic detector struggles with (art crossing gutters, slanted gutters, borderless or black panels). To use: Experimental features -> Gutter-based panel detection
 
 ## Fixed
 
