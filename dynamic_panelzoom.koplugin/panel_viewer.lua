@@ -155,6 +155,19 @@ function PanelViewer:setupTouchZones()
                 return false -- not handled: let it fall through to normal tap navigation
             end,
         },
+        {
+            id = "panelviewer_quick_menu_tap",
+            ges = "tap",
+            screen_zone = { ratio_x = 0.85, ratio_y = 0.9, ratio_w = 0.15, ratio_h = 0.1 },
+            handler = function()
+                -- The callback returns false when the quick menu is turned off in the settings,
+                -- so the tap falls through to normal tap navigation
+                if self.onQuickMenuTap then
+                    return self.onQuickMenuTap() and true or false
+                end
+                return false
+            end,
+        },
     })
 end
 

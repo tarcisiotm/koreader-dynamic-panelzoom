@@ -39,6 +39,8 @@ local GutterPanelDetector = {
     min_panel_area = 0.02,  -- minimum panel area, as a fraction of the page
     border_trust = 0.4,     -- the dominant border colour must cover this much of the border
     scan_crop_max = 0.06,   -- dark scanner bands up to this fraction of a side are painted as background
+    scan_thin_restore = 1,  -- bands this thin (px) may be a panel frame at the page edge: when the page
+                            -- isn't rotated, they are put back before the flood fill (0 = off)
     noise_window = 24,      -- border pixels this close to the background colour measure paper noise
     no_dark_second = true,  -- light page: never take a dark second background colour (black panels
                             -- bleeding off the edges; black gutters have their own cut)
@@ -69,13 +71,15 @@ local GutterPanelDetector = {
     -- Leaf split: pieces without a drawn frame are fragments of one panel, not panels
     frame_min = 0.6,        -- min mean fraction of a piece's box outline that is drawn
     frame_absorb = 0.5,     -- framed pieces this much inside the unframed area are absorbed
+    frame_absorb_touch = true, -- ...as are framed pieces overlapping it at all (speed lines along a
+                            -- fragment's edges look like a frame; a real panel doesn't overlap the art)
     cut_tolerance = 4,      -- pieces tiling a leaf with straight cuts may overlap this many px
     cut_gap_slope = 0.02,   -- the gutter line of a first cut may tilt up to this slope
     touch_share = 0.9,      -- pieces whose boxes touch (no gap) along this much of their edge merge...
     touch_frame = 0.8,      -- ...unless the lines beside that edge are drawn frames this full
     cut_span = 0.85,        -- ...and each side of a cut must span this much of the region
     cut_gap_fill = 0.1,     -- a first cut whose sides are merged must follow a line at most this full
-    cut_nested_frame = 0.8, -- a nested cut whose sides are too narrow is still taken when the gutter
+    cut_nested_frame = 0.75, -- a nested cut whose sides are too narrow is still taken when the gutter
                             -- has drawn lines this full on both sides (0 = off)
     cut_lid = 2,            -- XY-cuts skip a gap covered by a drawn line along the region's first/last
                             -- this many lines (a frame drawn across it: one panel; 0 = off)...
@@ -139,6 +143,43 @@ function GutterPanelDetector:_scanBorder(raster)
         return k >= kmax and 0 or k
     end
     return band(h, rowJunk, false), band(h, rowJunk, true), band(w, colJunk, false), band(w, colJunk, true)
+end
+
+-- Copies the pixels of the bands at most `thin` px wide, before paintBands paints them.
+-- A 1 px "band" is often a panel frame drawn at the very edge of the page, not scanner junk;
+-- painting it over opens that panel to the flood fill and it disappears.
+-- Returns a flat list { index, r, g, b, index, r, g, b, ... }, or nil when there is nothing to keep.
+local function saveThinBands(raster, thin, top, bottom, left, right)
+    if not thin or thin <= 0 then return nil end
+    local w, h = raster.w, raster.h
+    local R, G, B = raster.r, raster.g, raster.b
+    local saved = {}
+    local function keep(i)
+        local n = #saved
+        saved[n + 1], saved[n + 2], saved[n + 3], saved[n + 4] = i, R[i], G[i], B[i]
+    end
+    if top > 0 and top <= thin then
+        for y = 0, top - 1 do for x = 0, w - 1 do keep(y * w + x) end end
+    end
+    if bottom > 0 and bottom <= thin then
+        for y = h - bottom, h - 1 do for x = 0, w - 1 do keep(y * w + x) end end
+    end
+    if left > 0 and left <= thin then
+        for y = 0, h - 1 do for x = 0, left - 1 do keep(y * w + x) end end
+    end
+    if right > 0 and right <= thin then
+        for y = 0, h - 1 do for x = w - right, w - 1 do keep(y * w + x) end end
+    end
+    return #saved > 0 and saved or nil
+end
+
+-- Puts back the pixels saved by saveThinBands
+local function restoreBands(raster, saved)
+    local R, G, B = raster.r, raster.g, raster.b
+    for k = 1, #saved, 4 do
+        local i = saved[k]
+        R[i], G[i], B[i] = saved[k + 1], saved[k + 2], saved[k + 3]
+    end
 end
 
 -- Paints the scanner bands with the background colour so the flood fill enters there.
@@ -1024,7 +1065,7 @@ function GutterPanelDetector:_splitLeaf(mask, w, h, leaf, min_w, min_h)
                 local ix = math.min(c[3], rb[3]) - math.max(c[1], rb[1])
                 local iy = math.min(c[4], rb[4]) - math.max(c[2], rb[2])
                 local area = (c[3] - c[1]) * (c[4] - c[2])
-                if ix > 0 and iy > 0 and ix * iy > self.frame_absorb * area then
+                if ix > 0 and iy > 0 and (self.frame_absorb_touch or ix * iy > self.frame_absorb * area) then
                     rb = { math.min(rb[1], c[1]), math.min(rb[2], c[2]), math.max(rb[3], c[3]), math.max(rb[4], c[4]) }
                     changed = true
                 else
@@ -1578,7 +1619,9 @@ function GutterPanelDetector:detect(document, pageno)
     local crop_t, crop_b, crop_l, crop_r = self:_scanBorder(raster)
     local bg_r, bg_g, bg_b, trusted, fraction, tol, second =
         self:_estimateBackground(raster, crop_t, crop_b, crop_l, crop_r)
+    local thin_bands = nil
     if crop_t + crop_b + crop_l + crop_r > 0 then
+        thin_bands = saveThinBands(raster, self.scan_thin_restore, crop_t, crop_b, crop_l, crop_r)
         paintBands(raster, crop_t, crop_b, crop_l, crop_r, bg_r, bg_g, bg_b)
     end
     info.scan_crop = string.format("%d,%d,%d,%d", crop_t, crop_b, crop_l, crop_r)
@@ -1593,6 +1636,13 @@ function GutterPanelDetector:detect(document, pageno)
     -- Tilted scans: straighten the raster; boxes are mapped back at the end
     local skew = self.deskew and self:_deskew(raster, bg_r, bg_g, bg_b, tol, second) or 0
     info.skew = skew
+    if thin_bands and skew == 0 then
+        -- The page was not rotated: put thin bands back, so a frame line at the page edge still
+        -- closes its panel against the flood fill (the background and tilt estimates used the crop)
+        restoreBands(raster, thin_bands)
+        info.thin_bands_restored = true
+    end
+    thin_bands = nil
     local mask = self:_backgroundMask(raster, bg_r, bg_g, bg_b, tol, second)
     -- Copy of the background mask (taken before the flood fill changes `mask`) and the
     -- dark mask (1 = brightness far from the background: border-like, e.g. black on white)
