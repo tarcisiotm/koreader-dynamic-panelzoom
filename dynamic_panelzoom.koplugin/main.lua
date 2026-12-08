@@ -36,6 +36,7 @@ local USER_SETTINGS = {
     refresh_type_flash_ui = false, -- Flash UI refresh Type (slower)
     refresh_type_full = false, -- Full refresh type (slowest)
     progress_tap_enabled = false, -- Shows a tooltip with the current book progress
+    quick_menu_tap_enabled = true, -- Bottom-right tap in the panel viewer opens the quick menu (status + Continuous Reading Mode)
     experimental_gutter_detection_enabled = false, -- Detect panels by their gutters (gutter_panel_detector.lua)
     gutter_debug_overlay_enabled = false, -- Show the detected panels on the full page after each analysis
     gutter_save_debug_images = false, -- Save each analysed page as debug_page_<n>.png in the plugin folder
@@ -150,6 +151,7 @@ function PanelZoomIntegration:init()
     self._panel_cache = {}
     self.current_panels = {}
     self:loadSavedSettings()
+    self:onDispatcherRegisterActions()
 
     -- Auto-detect JSON and integrate with Panel Zoom when document is opened
     self.onDocumentLoaded = function()
@@ -304,6 +306,7 @@ end
 -- Spatial navigation methods for PanelViewer
 function PanelZoomIntegration:handleTapRight()
     if self._is_switching or self._is_changing_page then return end
+    if self:_endFullPagePeek() then return end
     self._is_switching = true
     UIManager:scheduleIn(0.3, function() self._is_switching = false end)
     
@@ -356,6 +359,7 @@ end
 
 function PanelZoomIntegration:handleTapLeft()
     if self._is_switching or self._is_changing_page then return end
+    if self:_endFullPagePeek() then return end
     self._is_switching = true
     UIManager:scheduleIn(0.3, function() self._is_switching = false end)
     
@@ -406,7 +410,212 @@ function PanelZoomIntegration:handleTapLeft()
     end
 end
 
+-- Bottom-right quick menu: status row + one action button
+function PanelZoomIntegration:showQuickMenu(in_spread)
+    local QuickMenu = require("quick_menu")
+    local refresh_btn = { text = _("Refresh screen"), callback = function() self:fullScreenRefresh() end }
+    local rows
+    local page
+    if in_spread and self._spread_viewer then
+        page = self._spread_viewer:getCenterPage()
+        rows = {
+            {
+                { text = _("Fit height"), callback = function()
+                    if self._spread_viewer then self._spread_viewer:fitHeight() end
+                end },
+                { text = _("Fit two pages"), callback = function()
+                    if self._spread_viewer then self._spread_viewer:fitTwoPages() end
+                end },
+                refresh_btn,
+            },
+            {
+                { text = _("Leave Continuous Reading Mode"), callback = function() self:leaveDoubleSpread() end },
+            },
+        }
+    else
+        page = self:getSafePageNumber()
+        local row1 = {}
+        if Device:hasFrontlight() then
+            table.insert(row1, { text = _("Frontlight"), callback = function() self:showFrontlightDialog() end })
+        end
+        table.insert(row1, { text = _("Go to page"), callback = function() self:showGoToPageDialog() end })
+        table.insert(row1, { text = _("Full page"), callback = function() self:showFullPagePeek() end })
+        rows = {
+            row1,
+            {
+                refresh_btn,
+                { text = _("Continuous Reading Mode"), callback = function() self:enterDoubleSpread() end },
+            },
+        }
+    end
+
+    local total = self.ui.document and self.ui.document:getPageCount()
+    UIManager:show(QuickMenu:new{
+        buttons = rows,
+        page_info = { page = page, total = total },
+    })
+end
+
+-- KOReader's own brightness / warmth panel
+function PanelZoomIntegration:showFrontlightDialog()
+    local ok, FrontLightWidget = pcall(require, "ui/widget/frontlightwidget")
+    if ok and FrontLightWidget then
+        UIManager:show(FrontLightWidget:new{})
+    end
+end
+
+-- Strongest e-ink clear, to remove ghosting: the same gray clear-flash used between panels
+-- (refreshPanelViewer), always in "full" mode whatever the refresh setting. Runs on the next
+-- tick, after the quick menu has closed, so the redraw shows the panel (or strip) underneath.
+function PanelZoomIntegration:fullScreenRefresh()
+    UIManager:nextTick(function()
+        local viewer = self._spread_viewer or self._current_imgviewer
+        if viewer then
+            self:refreshPanelViewer(viewer, "full")
+        else
+            UIManager:setDirty("all", "full")
+        end
+    end)
+end
+
+-- Page picker; the chosen page opens on its first panel
+function PanelZoomIntegration:showGoToPageDialog()
+    local document = self.ui.document
+    if not document then return end
+    local total = document:getPageCount()
+    local current = self:getSafePageNumber()
+    local SpinWidget = require("ui/widget/spinwidget")
+    UIManager:show(SpinWidget:new{
+        title_text = _("Go to page"),
+        value = current,
+        value_min = 1,
+        value_max = total,
+        value_step = 1,
+        value_hold_step = 10,
+        ok_text = _("Go"),
+        callback = function(spin)
+            local target = spin.value
+            if target and target ~= current and self._current_imgviewer then
+                self:changePage(target - current, true)
+            end
+        end,
+    })
+end
+
+-- Shows the whole page; the next left/right tap returns to the same panel
+function PanelZoomIntegration:showFullPagePeek()
+    if not self._current_imgviewer then return end
+    self:cleanupPreloadedImage()
+    self._full_page_peek = true
+    self:displayCurrentPanel({ x = 0, y = 0, w = 1, h = 1 })
+end
+
+-- Ends a full-page look; returns true if one was active (the tap is then used up)
+function PanelZoomIntegration:_endFullPagePeek()
+    if not self._full_page_peek then return false end
+    self._full_page_peek = false
+    self:displayCurrentPanel()
+    return true
+end
+
+function PanelZoomIntegration:enterDoubleSpread()
+    if self._spread_viewer then return end
+    local document = self.ui and self.ui.document
+    if not document or not self.ui.paging then
+        UIManager:show(InfoMessage:new{ text = _("Continuous Reading Mode needs a comic or PDF document"), timeout = 2 })
+        return
+    end
+
+    -- The preloaded panel is a cache tile; drop it so it can't be used after eviction
+    self:cleanupPreloadedImage()
+
+    local doc_cfg = document.info and document.info.config or {}
+    local SpreadViewer = require("spread_viewer")
+    local start_page = self:getSafePageNumber()
+    self._spread_start_page = start_page
+    self._spread_viewer = SpreadViewer:new{
+        document = document,
+        start_page = start_page,
+        reading_direction = self:getEffectiveReadingDirection(),
+        render_fn = function(pageno, rect, scale)
+            return self:renderPageRegion(pageno, rect, scale)
+        end,
+        doc_settings = { contrast = doc_cfg.contrast, invert = doc_cfg.invert },
+        onMenuTap = function() self:showQuickMenu(true) end,
+        onLeave = function() self:leaveDoubleSpread() end,
+    }
+    -- Shown on top of the PanelViewer (if any), which stays open underneath so the
+    -- full page is never revealed between modes
+    UIManager:show(self._spread_viewer)
+    self._spread_viewer:refresh()
+    logger.info(string.format("DynamicPanelZoom: Continuous Reading Mode on at page %d", start_page))
+end
+
+-- Closes the spread viewer; `navigate` = false only closes it (used when the whole viewer closes)
+function PanelZoomIntegration:leaveDoubleSpread(navigate)
+    local viewer = self._spread_viewer
+    if not viewer then return end
+    local page = viewer:getCenterPage()
+    local start_page = self._spread_start_page or page
+    self._spread_viewer = nil
+    self._spread_start_page = nil
+    logger.info(string.format("DynamicPanelZoom: Continuous Reading Mode off at page %d (started at %d)", page, start_page))
+
+    -- NOTE: the PanelViewer's image is a tile-cache buffer, and spread rendering may have
+    -- evicted (freed) it. So it is never repainted as is: its panel is rendered again first.
+    if navigate ~= false and self._current_imgviewer and page ~= start_page then
+        -- Keep the spread viewer covering the screen until the normal page-change flow
+        -- has shown the new page's first panel (last one when moving backward), then close it
+        self._spread_pending_close = viewer
+        self:changePage(page - start_page)
+        return
+    end
+
+    UIManager:close(viewer) -- frees its buffer (onCloseWidget)
+    if navigate == false then return end
+
+    if self._current_imgviewer then
+        self:displayCurrentPanel()
+    elseif page ~= self:getSafePageNumber() then
+        -- Opened from the reader (gesture): just move the reader to that page
+        self.ui:handleEvent(Event:new("GotoPage", page))
+    end
+end
+
+-- Closes a spread viewer that was kept open to cover a page change
+function PanelZoomIntegration:_closePendingSpread()
+    local viewer = self._spread_pending_close
+    if viewer then
+        self._spread_pending_close = nil
+        UIManager:close(viewer)
+    end
+end
+
+function PanelZoomIntegration:onToggleDoubleSpread()
+    if self._spread_viewer then
+        self:leaveDoubleSpread()
+    else
+        self:enterDoubleSpread()
+    end
+    return true
+end
+
+function PanelZoomIntegration:onDispatcherRegisterActions()
+    Dispatcher:registerAction("dynamic_panelzoom_double_spread", {
+        category = "none",
+        event = "ToggleDoubleSpread",
+        title = _("Continuous Reading Mode (Dynamic Panel Zoom)"),
+        paging = true,
+    })
+end
+
 function PanelZoomIntegration:closeViewer()
+    if self._spread_viewer then
+        self:leaveDoubleSpread(false)
+    end
+    self:_closePendingSpread()
+    self._full_page_peek = false
+    self._displayed_panel = nil
     if self._current_imgviewer then
         -- Ensure E-Ink refresh suppression is restored if we were mid-page-change
         if UIManager.currently_scrolling then
@@ -508,6 +717,7 @@ function PanelZoomIntegration:displayPreloadedPanel()
         custom_position.x, custom_position.y, image_w, image_h, screen_w, screen_h))
     
     self:refreshPanelViewer(self._current_imgviewer)
+    self._displayed_panel = nil -- the current panel (see displayCurrentPanel)
 
     -- Clear preloaded data after use
     self._preloaded_image = nil
@@ -522,6 +732,33 @@ function PanelZoomIntegration:displayPreloadedPanel()
     end)
     
     return true
+end
+
+-- Renders `rect` (page-native units) of `pageno` at `scale`, with the document's gamma.
+-- The returned buffer belongs to KOReader's tile cache: never free it, and copy it out
+-- before rendering anything else if you need it to survive (the cache frees evicted tiles).
+-- `rect.scaled_rect` (zoomed pixels) makes renderPage draw exactly that region instead of
+-- possibly the whole page; it is derived from `rect` when the caller didn't set it.
+function PanelZoomIntegration:renderPageRegion(pageno, rect, scale)
+    local doc_cfg = self.ui.document.info.config or {}
+    local gamma = self.ui.view.state.gamma or doc_cfg.gamma or 1.0
+
+    if not rect.scaled_rect then
+        local scaled_rect = Geom:new(rect):copy()
+        scaled_rect:transformByScale(scale, scale)
+        rect.scaled_rect = scaled_rect
+    end
+
+    local tile
+    local info = debug.getinfo(self.ui.document.renderPage, "u")
+    if info and info.nparams and info.nparams >= 8 then
+        -- New signature: pageno, rect, zoom, rotation, gamma, saturation, hinting
+        tile = self.ui.document:renderPage(pageno, rect, scale, 0, gamma, 1.0, true)
+    else
+        -- Old signature: pageno, rect, zoom, rotation, gamma, hinting
+        tile = self.ui.document:renderPage(pageno, rect, scale, 0, gamma, true)
+    end
+    return tile and tile.bb
 end
 
 -- Custom drawPagePart that applies document settings
@@ -584,17 +821,7 @@ function PanelZoomIntegration:drawPagePartWithSettings(pageno, rect, panel_cente
     scaled_rect:transformByScale(final_scale, final_scale)
     rect.scaled_rect = scaled_rect
 
-    local tile
-    local renderPage = self.ui.document.renderPage
-    local info = debug.getinfo(renderPage, "u")
-    if info and info.nparams and info.nparams >= 8 then
-        -- New signature: pageno, rect, zoom, rotation, gamma, saturation, hinting
-        tile = self.ui.document:renderPage(pageno, rect, final_scale, 0, gamma, 1.0, true)
-    else
-        -- Old signature: pageno, rect, zoom, rotation, gamma, hinting
-        tile = self.ui.document:renderPage(pageno, rect, final_scale, 0, gamma, true)
-    end
-    local image = tile and tile.bb
+    local image = self:renderPageRegion(pageno, rect, final_scale)
 
     -- 8. POST-PROCESSING
     if image then
@@ -652,7 +879,8 @@ function PanelZoomIntegration:cleanupPreloadedImage()
     end
 end
 
-function PanelZoomIntegration:changePage(diff)
+-- `start_at_first`: open the new page on its first panel even when moving backward (Go to page)
+function PanelZoomIntegration:changePage(diff, start_at_first)
     -- DO NOT close the current panel viewer immediately. 
     -- Leaving it open keeps the screen covered with the last panel 
     -- while KOReader renders the new full page in the background, 
@@ -664,6 +892,8 @@ function PanelZoomIntegration:changePage(diff)
     -- Save current state for the event-driven flow
     self._is_changing_page = true
     self._page_change_diff = diff
+    self._page_change_start_first = start_at_first and true or false
+    self._full_page_peek = false
 
     -- FLASH PREVENTION: Suppress E-Ink screen refreshes while KOReader
     -- renders the new page underneath our PanelViewer.
@@ -686,6 +916,8 @@ function PanelZoomIntegration:changePage(diff)
             self._is_changing_page = false
             self._page_change_diff = nil
         end
+        -- Never leave a spread viewer stuck on screen if the page change didn't complete
+        self:_closePendingSpread()
     end)
 
     -- Trigger page navigation.
@@ -737,7 +969,7 @@ function PanelZoomIntegration:_onPageChangeComplete(new_page_no)
         if #self.current_panels > 0 then
             -- Moving Forward (diff > 0): Start at first panel of new page.
             -- Moving Backward (diff < 0): Start at last panel of previous page.
-            self.current_panel_index = (diff > 0) and 1 or #self.current_panels
+            self.current_panel_index = (diff > 0 or self._page_change_start_first) and 1 or #self.current_panels
             self:displayCurrentPanel()
         else
             UIManager:show(InfoMessage:new{ text = _("DynamicPanelZoom: No panels available after page change, closing viewer"), timeout = 1 })
@@ -746,6 +978,10 @@ function PanelZoomIntegration:_onPageChangeComplete(new_page_no)
 
         self._is_changing_page = false
         self._page_change_diff = nil
+        self._page_change_start_first = false
+
+        -- Leaving Continuous Reading Mode on another page: the new panel is ready, uncover it
+        self:_closePendingSpread()
     end)
 end
 
@@ -1578,7 +1814,7 @@ end
 function PanelZoomIntegration:switchToZoomMode()
     logger.info("DynamicPanelZoom: Switching to Free Zoom Mode")
     
-    local panel = self.current_panels[self.current_panel_index]
+    local panel = self._displayed_panel or self.current_panels[self.current_panel_index]
     if not panel then return false end
 
     local page = self:getSafePageNumber()
@@ -1682,9 +1918,12 @@ function PanelZoomIntegration:switchToZoomMode()
     return true
 end
 
-function PanelZoomIntegration:displayCurrentPanel()
+-- `panel_override`: show this panel instead of the current one (e.g. the full page)
+function PanelZoomIntegration:displayCurrentPanel(panel_override)
     logger.info("DynamicPanelZoom: displayCurrentPanel called")
-    local panel = self.current_panels[self.current_panel_index]
+    local panel = panel_override or self.current_panels[self.current_panel_index]
+    -- Zoom gestures read this, so they zoom into what is actually on screen
+    self._displayed_panel = panel_override
     if not panel then 
         logger.warn("DynamicPanelZoom: No panel data found for index " .. self.current_panel_index)
         return false 
@@ -1781,6 +2020,11 @@ function PanelZoomIntegration:displayCurrentPanel()
         end,
         progress_tap_enabled = self.progress_tap_enabled,
         onProgressTap = function() self:showProgressTooltip() end,
+        onQuickMenuTap = function()
+            if not self.quick_menu_tap_enabled then return false end
+            self:showQuickMenu(false)
+            return true
+        end,
     }
     
     self._current_imgviewer = panel_viewer
@@ -1804,8 +2048,10 @@ end
 -- Directly clear the screen to a flat gray and flash it, bypassing
 -- UIManager's dirty-widget queue entirely, so the e-ink clear is
 -- guaranteed to happen before the new panel is painted (fixes ghosting)
-function PanelZoomIntegration:refreshPanelViewer(panel_viewer)
+-- `mode_override`: use this refresh mode instead of the setting (the quick menu's Refresh screen)
+function PanelZoomIntegration:refreshPanelViewer(panel_viewer, mode_override)
     if not panel_viewer then return end
+    local refresh_mode = mode_override or self.refresh_mode
 
     local full_region = Geom:new{
         x = 0, y = 0,
@@ -1817,9 +2063,9 @@ function PanelZoomIntegration:refreshPanelViewer(panel_viewer)
     if Screen.bb then
         Screen.bb:paintRect(full_region.x, full_region.y, full_region.w, full_region.h,
             Blitbuffer.Color8(128))
-        if self.refresh_mode == "full" and Screen.refreshFull then
+        if refresh_mode == "full" and Screen.refreshFull then
             Screen:refreshFull(full_region.x, full_region.y, full_region.w, full_region.h)
-        elseif self.refresh_mode == "flashui" and Screen.refreshFlashUI then
+        elseif refresh_mode == "flashui" and Screen.refreshFlashUI then
             Screen:refreshFlashUI(full_region.x, full_region.y, full_region.w, full_region.h)
         end
         -- "ui" mode: skip the direct clear-flash entirely
@@ -1871,7 +2117,7 @@ end
 function PanelZoomIntegration:switchToZoomModeAtBox(ges)
     if self._zoom_overlay_active then return false end
 
-    local panel = self.current_panels[self.current_panel_index]
+    local panel = self._displayed_panel or self.current_panels[self.current_panel_index]
     if not panel or not ges or not ges.pos or not ges.span then
         return false
     end
@@ -2386,6 +2632,15 @@ Full Refresh - Slowest: The strongest screen clear. Eliminates ghosting complete
                         callback = function()
                             self.progress_tap_enabled = not self.progress_tap_enabled
                             logger.info("DynamicPanelZoom: Progress Tap Enabled to " .. tostring(self.progress_tap_enabled))
+                            self:savePluginSettings()
+                        end,
+                    },
+                    {
+                        text = _("Show quick menu on bottom right tap"),
+                        checked_func = function() return self.quick_menu_tap_enabled end,
+                        callback = function()
+                            self.quick_menu_tap_enabled = not self.quick_menu_tap_enabled
+                            logger.info("DynamicPanelZoom: Quick menu tap enabled: " .. tostring(self.quick_menu_tap_enabled))
                             self:savePluginSettings()
                         end,
                     },
