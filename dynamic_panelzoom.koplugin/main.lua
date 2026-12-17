@@ -166,6 +166,10 @@ function PanelZoomIntegration:init()
     self.onPageUpdate = function(_, new_page_no)
         if self._is_changing_page then
             self:_onPageChangeComplete(new_page_no)
+        elseif self._current_imgviewer and not self._spread_viewer then
+            -- Moved by something else while the panel viewer is open (KOReader's Go to
+            -- dialog, skimming): show the new page's first panel
+            self:_followExternalPageChange()
         else
             self:checkAndIntegratePanelZoom()
         end
@@ -478,28 +482,32 @@ function PanelZoomIntegration:fullScreenRefresh()
     end)
 end
 
--- Page picker; the chosen page opens on its first panel
+-- Follows a page change made outside changePage while the panel viewer is open (KOReader's
+-- Go to dialog and its Skim widget): the new page opens on its first panel. Waits until the
+-- page has stopped changing for a moment, so skimming doesn't detect every page passed.
+function PanelZoomIntegration:_followExternalPageChange()
+    if self._follow_page_fn then UIManager:unschedule(self._follow_page_fn) end
+    self._follow_page_fn = function()
+        self._follow_page_fn = nil
+        if not self._current_imgviewer or self._spread_viewer or self._is_changing_page then return end
+        local page = self:getSafePageNumber()
+        if page == self.last_page_seen then return end
+        logger.info(string.format("DynamicPanelZoom: Following page change to %d", page))
+        self:cleanupPreloadedImage()
+        self._is_changing_page = true
+        self._page_change_start_first = true
+        self._full_page_peek = false
+        self:_onPageChangeComplete(page)
+    end
+    UIManager:scheduleIn(0.3, self._follow_page_fn)
+end
+
+-- KOReader's own Go to dialog (the one in the reader menu). It moves the page itself; the
+-- panel viewer follows it (_followExternalPageChange).
 function PanelZoomIntegration:showGoToPageDialog()
-    local document = self.ui.document
-    if not document then return end
-    local total = document:getPageCount()
-    local current = self:getSafePageNumber()
-    local SpinWidget = require("ui/widget/spinwidget")
-    UIManager:show(SpinWidget:new{
-        title_text = _("Go to page"),
-        value = current,
-        value_min = 1,
-        value_max = total,
-        value_step = 1,
-        value_hold_step = 10,
-        ok_text = _("Go"),
-        callback = function(spin)
-            local target = spin.value
-            if target and target ~= current and self._current_imgviewer then
-                self:changePage(target - current, true)
-            end
-        end,
-    })
+    if self.ui.gotopage then
+        self.ui.gotopage:onShowGotoDialog()
+    end
 end
 
 -- Shows the whole page; the next left/right tap returns to the same panel
@@ -614,6 +622,10 @@ function PanelZoomIntegration:closeViewer()
         self:leaveDoubleSpread(false)
     end
     self:_closePendingSpread()
+    if self._follow_page_fn then
+        UIManager:unschedule(self._follow_page_fn)
+        self._follow_page_fn = nil
+    end
     self._full_page_peek = false
     self._displayed_panel = nil
     if self._current_imgviewer then
