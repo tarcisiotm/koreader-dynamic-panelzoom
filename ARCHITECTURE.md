@@ -42,7 +42,7 @@ Hold → `switchToZoomMode`; spread → `switchToZoomModeAtBox`. Both use KORead
 **Quick menu**
 `PanelViewer` corner tap → `showQuickMenu` → `QuickMenu`. Its actions:
 - Frontlight
-- Go to page (`showGoToPageDialog`)
+- Go to page (`showGoToPageDialog`: KOReader's own Go to dialog)
 - Full page (`showFullPagePeek`)
 - Refresh screen (`fullScreenRefresh`)
 - Continuous Reading Mode (`enterDoubleSpread` / `leaveDoubleSpread`)
@@ -55,7 +55,7 @@ Hold → `switchToZoomMode`; spread → `switchToZoomModeAtBox`. Both use KORead
 **Lifecycle and hooks**
 - `init`: loads settings, registers the Dispatcher action, sets the `onDocumentLoaded` / `onPageUpdate` handlers, and installs the menu.
 - `integrateWithPanelZoom` / `restoreOriginalPanelZoom`: swap KOReader's `onPanelZoom` for `onIntegratedPanelZoom`, and back.
-- `onPageUpdate` (set in `init`): during one of our page changes it calls `_onPageChangeComplete`; otherwise it re-checks the integration.
+- `onPageUpdate` (set in `init`): during one of our page changes it calls `_onPageChangeComplete`. While the panel viewer is open, a page change made by something else (KOReader's Go to dialog, skimming) is followed with `_followExternalPageChange`. Otherwise it re-checks the integration.
 
 **Settings**
 - `USER_SETTINGS`: the table of every persistent option and its default.
