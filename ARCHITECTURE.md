@@ -26,7 +26,6 @@ Auto-start (optional, comics): `onReaderReady` → `_scheduleAutoStart` (sets vi
 **Detection**
 `importToggleZoomPanels` picks one detector:
 - `analyzePageForPanelsGutter`: `GutterIntegration` + `GutterPanelDetector`, falling back to the classic detector when needed.
-- `analyzePageForPanelsExperimental`: the classic detector with experimental sorting.
 - `analyzePageForPanels`: the classic KOPT detector (default).
 
 Results are sorted (`sortPanelsByReadingOrder`, with yonkoma support) and cached per document, settings key (`_detectionCacheKey`) and page.
@@ -38,7 +37,7 @@ Results are sorted (`sortPanelsByReadingOrder`, with yonkoma support) and cached
 `renderPageRegion` (render one region of a page) → `drawPagePartWithSettings` (fit, position, contrast). Then `refreshPanelViewer`, which does the gray clear-flash according to the refresh setting.
 
 **Zoom**
-Hold → `switchToZoomMode`; spread → `switchToZoomModeAtBox`. Both use KOReader's `ImageViewer` and re-render a bounded region when you pan into its edge.
+Hold → `switchToZoomMode`; spread → `switchToZoomModeAtBox`, which maps the fingers to the page through `_current_panel_view` (page rect, position and scale of the image on screen, set by every panel display, preloaded ones included). Both use KOReader's `ImageViewer` and re-render a bounded region when you pan into its edge.
 
 **Quick menu**
 `PanelViewer` corner tap → `showQuickMenu` → `QuickMenu`. Its actions:

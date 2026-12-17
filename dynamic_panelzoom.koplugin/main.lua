@@ -25,7 +25,6 @@ local USER_SETTINGS = {
     zoom_initial_scale = 1.2, -- Default 1.2x initial software scale for the free zoom mode
     zoom_spread_gesture_enabled = true,
     panelzoom_tap_forward_zone = "auto", -- auto, left, or right
-    experimental_panel_sorting_enabled = false,
     yonkoma_mode_enabled = false, -- Read 4koma pages column by column instead of row by row
     display_full_page_before = false,   -- Show full page before showing the first panel
     display_full_page_after = false,   -- Show full page after showing the last panel
@@ -757,6 +756,7 @@ function PanelZoomIntegration:preloadNextPanel()
                     self._preloaded_panel = next_panel  -- Store panel data
                     self._preloaded_dim = dim          -- Store dimensions
                     self._preloaded_custom_position = custom_position  -- Store calculated position
+                    self._preloaded_view = self:_panelView(rect, image, custom_position)
                     logger.info("DynamicPanelZoom: Successfully preloaded next panel with document settings")
                 else
                     logger.warn("DynamicPanelZoom: Failed to preload next panel")
@@ -800,6 +800,7 @@ function PanelZoomIntegration:displayPreloadedPanel()
     
     self:refreshPanelViewer(self._current_imgviewer)
     self._displayed_panel = nil -- the current panel (see displayCurrentPanel)
+    self._current_panel_view = self._preloaded_view
 
     -- Clear preloaded data after use
     self._preloaded_image = nil
@@ -807,6 +808,7 @@ function PanelZoomIntegration:displayPreloadedPanel()
     self._preloaded_panel = nil
     self._preloaded_dim = nil
     self._preloaded_custom_position = nil
+    self._preloaded_view = nil
     
     -- Start preloading the next panel
     UIManager:scheduleIn(0.1, function()
@@ -958,7 +960,15 @@ function PanelZoomIntegration:cleanupPreloadedImage()
         self._preloaded_image = nil
         self._preloaded_panel_index = nil
         self._preloaded_custom_position = nil
+        self._preloaded_view = nil
     end
+end
+
+-- What a shown panel image covers: its page rect, screen top-left and scale (screen px per page unit)
+function PanelZoomIntegration:_panelView(rect, image, pos)
+    if not (rect and image and pos) or rect.w <= 0 or rect.h <= 0 then return nil end
+    return { rect = { x = rect.x, y = rect.y, w = rect.w, h = rect.h },
+             sx = pos.x, sy = pos.y, scale = image:getWidth() / rect.w }
 end
 
 -- `start_at_first`: open the new page on its first panel even when moving backward (Go to page)
@@ -1173,8 +1183,6 @@ function PanelZoomIntegration:importToggleZoomPanels()
     self._last_detection_info = nil
     if self.experimental_gutter_detection_enabled then
         self.current_panels = self:analyzePageForPanelsGutter(page_idx)
-    elseif self.experimental_panel_sorting_enabled then
-        self.current_panels = self:analyzePageForPanelsExperimental(page_idx)
     else
         self.current_panels = self:analyzePageForPanels(page_idx)
     end
@@ -1219,7 +1227,6 @@ function PanelZoomIntegration:_detectionCacheKey()
         tostring(self.gutter_sensitivity),
         tostring(self.gutter_resolution),
         tostring(self.gutter_fallback_enabled),
-        tostring(self.experimental_panel_sorting_enabled),
         tostring(self.yonkoma_mode_enabled),
         tostring(self.display_full_page_before),
         tostring(self.display_full_page_after),
@@ -1602,175 +1609,6 @@ function PanelZoomIntegration:analyzePageForPanelsGutter(pageno)
     return panels
 end
 
-function PanelZoomIntegration:analyzePageForPanelsExperimental(pageno)
-    local ffi = require("ffi")
-    local leptonica = ffi.loadlib("leptonica", "6")
-    
-    if not self.ui.document or not self.ui.document._document then return {} end
-    
-    local KOPTContext = require("ffi/koptcontext")
-    local page_size = self.ui.document:getNativePageDimensions(pageno)
-    
-    if not page_size then return {} end
-    
-    local target_w = page_size.w
-    local target_h = page_size.h
-    
-    local bbox = {
-        x0 = 0, y0 = 0,
-        x1 = target_w,
-        y1 = target_h,
-    }
-    
-    local Document = require("document/document")
-    local koptinterface
-    if self.ui.document.koptinterface then
-        koptinterface = self.ui.document.koptinterface
-    end
-    
-    local kc
-    if koptinterface and koptinterface.createContext then
-        kc = koptinterface:createContext(self.ui.document, pageno, bbox)
-    else
-        kc = KOPTContext.new()
-        kc:setZoom(1.0)
-        kc:setBBox(bbox.x0, bbox.y0, bbox.x1, bbox.y1)
-    end
-    
-    local page = self.ui.document._document:openPage(pageno)
-    if not page then 
-        if kc.free then kc:free() end
-        return {} 
-    end
-    
-    page:getPagePix(kc, self.ui.document.render_mode)
-    
-    local initial_boxes = {}
-    
-    if kc.src.data then
-        local KOPTContextClass = require("ffi/koptcontext")
-        local k2pdfopt = KOPTContextClass.k2pdfopt
-        
-        local function _gc_ptr(p, destructor)
-            return p and ffi.gc(p, destructor)
-        end
-        local function pixDestroy(pix)
-            leptonica.pixDestroy(ffi.new('PIX *[1]', pix))
-            ffi.gc(pix, nil)
-        end
-        local function boxDestroy(box)
-            leptonica.boxDestroy(ffi.new('BOX *[1]', box))
-            ffi.gc(box, nil)
-        end
-        local function boxaDestroy(boxa)
-            leptonica.boxaDestroy(ffi.new('BOXA *[1]', boxa))
-            ffi.gc(boxa, nil)
-        end
-
-        local pixs = _gc_ptr(k2pdfopt.bitmap2pix(kc.src, 0, 0, kc.src.width, kc.src.height), pixDestroy)
-        
-        local pixg
-        if leptonica.pixGetDepth(pixs) == 32 then
-            pixg = leptonica.pixConvertRGBToGrayFast(pixs)
-        else
-            pixg = leptonica.pixClone(pixs)
-        end
-        pixg = _gc_ptr(pixg, pixDestroy)
-        
-        local pix_inverted = _gc_ptr(leptonica.pixInvert(nil, pixg), pixDestroy)
-        local pix_thresholded = _gc_ptr(leptonica.pixThresholdToBinary(pix_inverted, 50), pixDestroy)
-        leptonica.pixInvert(pix_thresholded, pix_thresholded)
-        
-        local bb = _gc_ptr(leptonica.pixConnCompBB(pix_thresholded, 8), boxaDestroy)
-        
-        local img_w = leptonica.pixGetWidth(pixs)
-        local img_h = leptonica.pixGetHeight(pixs)
-        
-        local function boxGetGeometry(box)
-            local geo = ffi.new('l_int32[4]')
-            leptonica.boxGetGeometry(box, geo, geo + 1, geo + 2, geo + 3)
-            return tonumber(geo[0]), tonumber(geo[1]), tonumber(geo[2]), tonumber(geo[3])
-        end
-
-        local count = leptonica.boxaGetCount(bb)
-        for index = 0, count - 1 do
-            local box = _gc_ptr(leptonica.boxaGetBox(bb, index, leptonica.L_CLONE), boxDestroy)
-            
-            -- We don't filter during extraction, we just get all boxes
-            local box_x, box_y, box_w, box_h = boxGetGeometry(box)
-            table.insert(initial_boxes, {
-                x = box_x / target_w,
-                y = box_y / target_h,
-                w = box_w / target_w,
-                h = box_h / target_h,
-            })
-        end
-    end
-    
-    page:close()
-    if kc.free then kc:free() end
-
-    logger.info(string.format("DynamicPanelZoom (Experimental): Extracted %d raw components from Leptonica", #initial_boxes))
-
-    -- 3.1 Minimum area filter
-    local filtered_boxes = {}
-    local min_area_threshold = 0.02 -- 2% of page area
-    for _, box in ipairs(initial_boxes) do
-        local area = box.w * box.h
-        -- Also check minimum w/h proportions to avoid extremely thin lines being accepted
-        if area >= min_area_threshold and box.w > 0.05 and box.h > 0.05 then
-            table.insert(filtered_boxes, box)
-        end
-    end
-
-    -- 3.2 Nesting check (discard boxes completely contained in others)
-    local final_boxes = {}
-    for i, box1 in ipairs(filtered_boxes) do
-        local is_nested = false
-        for j, box2 in ipairs(filtered_boxes) do
-            if i ~= j then
-                -- Add a small margin of error (0.01) for the nesting check
-                if box1.x >= box2.x - 0.01 and box1.y >= box2.y - 0.01 and 
-                   (box1.x + box1.w) <= (box2.x + box2.w) + 0.01 and 
-                   (box1.y + box1.h) <= (box2.y + box2.h) + 0.01 then
-                    is_nested = true
-                    break
-                end
-            end
-        end
-        if not is_nested then
-            table.insert(final_boxes, box1)
-        end
-    end
-
-    logger.info(string.format("DynamicPanelZoom (Experimental): %d components remaining after filtering", #final_boxes))
-
-    -- 4. Order panels with a recursive XY-cut (rows, then columns, then rows within columns...)
-    local effective_dir = self:getEffectiveReadingDirection()
-    local final_panels = self:sortPanelsByReadingOrder(final_boxes)
-
-    -- 5.1 Debug log the final ordered panel sequence
-    logger.info(string.format("DynamicPanelZoom (Experimental): Final sequence (%d panels) for %s reading direction:", #final_panels, effective_dir))
-    for i, p in ipairs(final_panels) do
-        logger.info(string.format("  Panel %d: x=%.3f, y=%.3f, w=%.3f, h=%.3f", i, p.x, p.y, p.w, p.h))
-    end
-
-    local has_panels = #final_panels > 0
-    local has_full_page = self.display_full_page_before or self.display_full_page_after
-
-    if has_panels and has_full_page and #final_panels > 1 then
-        if self.display_full_page_before then
-            table.insert(final_panels, 1, {x = 0, y = 0, w = 1, h = 1})
-        end
-
-        if self.display_full_page_after then
-            table.insert(final_panels, {x = 0, y = 0, w = 1, h = 1})
-        end
-    end
-
-    return final_panels
-end
-
 function PanelZoomIntegration:calculatePanelCenter(panel, dim)
     -- Calculate absolute center coordinates from panel JSON data
     -- Center_x = x + w/2, Center_y = y + h/2
@@ -2032,16 +1870,11 @@ function PanelZoomIntegration:displayCurrentPanel(panel_override)
     
     -- Create new image for the panel with document settings
     local image, rotate, custom_position = self:drawPagePartWithSettings(page, rect, center, panel, dim)
-    self._current_panel_screen_rect = {
-        x = custom_position.x,
-        y = custom_position.y,
-        w = image:getWidth(),
-        h = image:getHeight(),
-    }
-    if not image then 
+    if not image then
         logger.warn("DynamicPanelZoom: Could not draw page part")
-        return false 
+        return false
     end
+    self._current_panel_view = self:_panelView(rect, image, custom_position)
     
     logger.info("DynamicPanelZoom: Successfully created panel image with document settings")
 
@@ -2213,8 +2046,8 @@ function PanelZoomIntegration:switchToZoomModeAtBox(ges)
         return false
     end
 
-    local screen_rect = self._current_panel_screen_rect
-    if not screen_rect or screen_rect.w == 0 or screen_rect.h == 0 then
+    local view = self._current_panel_view
+    if not view or not view.scale or view.scale <= 0 then
         return self:switchToZoomMode()
     end
 
@@ -2242,18 +2075,12 @@ function PanelZoomIntegration:switchToZoomModeAtBox(ges)
     if box_x1 > screen_w * (1 - EDGE_THRESHOLD) then box_x1 = screen_w end
     if box_y1 > screen_h * (1 - EDGE_THRESHOLD) then box_y1 = screen_h end
 
-    -- Convert to panel-relative coordinates
-    local rel_x0 = math.max(0, math.min(1, (box_x0 - screen_rect.x) / screen_rect.w))
-    local rel_y0 = math.max(0, math.min(1, (box_y0 - screen_rect.y) / screen_rect.h))
-    local rel_x1 = math.max(0, math.min(1, (box_x1 - screen_rect.x) / screen_rect.w))
-    local rel_y1 = math.max(0, math.min(1, (box_y1 - screen_rect.y) / screen_rect.h))
-
-    local box = {
-        x = panel.x * dim.w + rel_x0 * panel.w * dim.w,
-        y = panel.y * dim.h + rel_y0 * panel.h * dim.h,
-        w = (rel_x1 - rel_x0) * panel.w * dim.w,
-        h = (rel_y1 - rel_y0) * panel.h * dim.h,
-    }
+    -- Screen -> page coordinates through what is actually shown (the render rect, which
+    -- Smart Fill and padding can make larger than the panel), clamped to the page
+    local function toPageX(sx) return math.max(0, math.min(dim.w, view.rect.x + (sx - view.sx) / view.scale)) end
+    local function toPageY(sy) return math.max(0, math.min(dim.h, view.rect.y + (sy - view.sy) / view.scale)) end
+    local px0, py0 = toPageX(box_x0), toPageY(box_y0)
+    local box = { x = px0, y = py0, w = toPageX(box_x1) - px0, h = toPageY(box_y1) - py0 }
 
     if box.w < 10 or box.h < 10 then
         return false
@@ -2266,7 +2093,7 @@ function PanelZoomIntegration:switchToZoomModeAtBox(ges)
     -- Target scale (page units -> screen pixels) so the selected box fills the screen.
     -- Capped relative to the current panel display scale to ignore accidental tiny spreads.
     local MAX_ZOOM_OVER_PANEL = 8.0
-    local panel_display_scale = screen_rect.w / (panel.w * dim.w)
+    local panel_display_scale = view.scale
     local target_scale = math.min(screen_w / box.w, screen_h / box.h)
     target_scale = math.min(target_scale, panel_display_scale * MAX_ZOOM_OVER_PANEL)
 
@@ -2754,16 +2581,6 @@ Full Refresh - Slowest: The strongest screen clear. Eliminates ghosting complete
             table.insert(menu_items, 7, {
                 text = _("Experimental features"),
                 sub_item_table = {
-                    {
-                        text = _("Experimental Panel Sorting (Z-pattern)"),
-                        checked_func = function() return self.experimental_panel_sorting_enabled end,
-                        callback = function()
-                            self.experimental_panel_sorting_enabled = not self.experimental_panel_sorting_enabled
-                            logger.info("DynamicPanelZoom: Experimental Panel Sorting set to " .. tostring(self.experimental_panel_sorting_enabled))
-                            self:invalidatePanelCache()
-                            self:savePluginSettings()
-                        end,
-                    },
                     {
                         text = _("Yonkoma (4koma) layout"),
                         checked_func = function() return self.yonkoma_mode_enabled end,
