@@ -21,6 +21,7 @@ A KOReader plugin that replaces the built-in Panel Zoom with its own panel detec
 
 **Opening panel view**
 `onIntegratedPanelZoom` → `importToggleZoomPanels` (detect, or reuse the cache) → `displayCurrentPanel` → `PanelViewer`.
+Auto-start (optional, comics): `onReaderReady` → `_scheduleAutoStart` (sets view mode page, fit full page) → `onIntegratedPanelZoom`.
 
 **Detection**
 `importToggleZoomPanels` picks one detector:

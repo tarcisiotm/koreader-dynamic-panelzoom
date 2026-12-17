@@ -43,6 +43,8 @@ local USER_SETTINGS = {
     gutter_sensitivity = "normal", -- low / normal / high: how readily panels are split when art crosses a gutter
     gutter_resolution = "balanced", -- fast / balanced / precise: analysis size of the page
     gutter_fallback_enabled = true, -- Try the classic detector when the gutter detector finds 1 panel or fewer
+    auto_start_panel_view = false, -- Open comic files (cbz, cbr, cb7, cbt) straight into panel view
+    auto_start_pdf = false, -- ...and PDFs too (only while auto_start_panel_view is on)
 }
 
 local PanelZoomIntegration = WidgetContainer:extend{
@@ -157,6 +159,17 @@ function PanelZoomIntegration:init()
     self.onDocumentLoaded = function()
         self:checkAndIntegratePanelZoom()
     end
+
+    -- Auto-start: open comics straight into panel view once the reader is ready
+    self.onReaderReady = function()
+        self:_scheduleAutoStart()
+    end
+    self.onCloseDocument = function()
+        if self._auto_start_fn then
+            UIManager:unschedule(self._auto_start_fn)
+            self._auto_start_fn = nil
+        end
+    end
     
     -- Page change handler: event-driven panel transitions
     -- KOReader dispatches PageUpdate as: handler(self, new_page_no, orig_mode)
@@ -207,6 +220,63 @@ function PanelZoomIntegration:checkAndIntegratePanelZoom()
     self._json_available = true -- we fake it to keep the integration flag happy
     self:integrateWithPanelZoom()
     logger.info("DynamicPanelZoom: Auto-integration enabled")
+end
+
+-- Quick tooltip when panel view opens or closes
+function PanelZoomIntegration:showPanelViewTooltip(on)
+    UIManager:show(InfoMessage:new{
+        text = on and _("Panel view on") or _("Panel view off"),
+        timeout = 1,
+    })
+end
+
+local AUTO_START_SUFFIXES = { cbz = true, cbr = true, cb7 = true, cbt = true }
+
+-- Opens a comic straight into panel view (auto_start_panel_view), once per opening. Only
+-- for comic archives (and PDFs with auto_start_pdf) in page mode; sets the reader to view
+-- mode page and fit full page first, as the plugin needs. Skips silently when anything else
+-- is on screen or the book is gone by then.
+function PanelZoomIntegration:_scheduleAutoStart()
+    if not self.auto_start_panel_view or self._auto_start_done then return end
+    local document = self.ui.document
+    if not document or not document.file or not self.ui.paging then return end
+    local suffix = (util.getFileNameSuffix(document.file) or ""):lower()
+    if not (AUTO_START_SUFFIXES[suffix] or (suffix == "pdf" and self.auto_start_pdf)) then return end
+    self._auto_start_done = true
+
+    if self.ui.view and self.ui.view.page_scroll then
+        logger.info("DynamicPanelZoom: Auto-start: switching to view mode page")
+        self.ui:handleEvent(Event:new("SetScrollMode", false))
+    end
+    if self.ui.zooming and self.ui.zooming.zoom_mode ~= "page" then
+        logger.info("DynamicPanelZoom: Auto-start: switching to fit full page")
+        self.ui:handleEvent(Event:new("SetZoomMode", "page"))
+    end
+
+    self._auto_start_fn = function()
+        self._auto_start_fn = nil
+        local reason
+        if not self.ui.document then
+            reason = "document closed"
+        elseif not self.integration_mode then
+            reason = "not integrated"
+        elseif self._current_imgviewer or self._spread_viewer then
+            reason = "viewer already open"
+        elseif UIManager.getTopmostVisibleWidget and UIManager:getTopmostVisibleWidget() ~= self.ui then
+            reason = "something else is on screen"
+        end
+        if reason then
+            logger.info("DynamicPanelZoom: Auto-start skipped: " .. reason)
+            return
+        end
+        logger.info("DynamicPanelZoom: Auto-start: opening panel view")
+        local ok, err = pcall(self.onIntegratedPanelZoom, self)
+        if not ok then
+            logger.warn("DynamicPanelZoom: Auto-start failed: " .. tostring(err))
+            self:closeViewer()
+        end
+    end
+    UIManager:scheduleIn(0.5, self._auto_start_fn)
 end
 
 -- Integrate with built-in Panel Zoom
@@ -2016,10 +2086,11 @@ function PanelZoomIntegration:displayCurrentPanel(panel_override)
         panel_aspect_ratio = panel_aspect_ratio,  -- Pass panel aspect ratio for border logic
         onTapRight = function() self:handleTapRight() end,
         onTapLeft = function() self:handleTapLeft() end,
-        onClose = function() 
+        onClose = function()
             self:closeViewer()
             -- Restore OCR when panel viewer is closed
             self:restoreOCR()
+            self:showPanelViewTooltip(false)
         end,
         onHold = function()
             self:switchToZoomMode()
@@ -2045,7 +2116,8 @@ function PanelZoomIntegration:displayCurrentPanel(panel_override)
     
     self:refreshPanelViewer(panel_viewer)
     logger.info("DynamicPanelZoom: New PanelViewer shown with flash-free refresh")
-    
+    self:showPanelViewTooltip(true)
+
     -- Start preloading the next panel after a short delay
     UIManager:scheduleIn(0.2, function()
         self:preloadNextPanel()
@@ -2638,6 +2710,24 @@ Full Refresh - Slowest: The strongest screen clear. Eliminates ghosting complete
             table.insert(menu_items, 6, {
                 text = _("Other Settings"),
                 sub_item_table = {
+                    {
+                        text = _("Open comics in panel view"),
+                        checked_func = function() return self.auto_start_panel_view end,
+                        callback = function()
+                            self.auto_start_panel_view = not self.auto_start_panel_view
+                            self:savePluginSettings()
+                        end,
+                    },
+                    {
+                        text = _("Also open PDFs in panel view"),
+                        enabled_func = function() return self.auto_start_panel_view end,
+                        checked_func = function() return self.auto_start_pdf end,
+                        callback = function()
+                            self.auto_start_pdf = not self.auto_start_pdf
+                            self:savePluginSettings()
+                        end,
+                        separator = true,
+                    },
                     {
                         text = _("Show progress on top right tap"),
                         checked_func = function() return self.progress_tap_enabled end,
