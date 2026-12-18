@@ -73,31 +73,29 @@ Hold → `switchToZoomMode`; spread → `switchToZoomModeAtBox`, which maps the 
 - `closeViewer`: closes every viewer and resets in-progress state.
 
 **Menu**
-- `setupPanelZoomMenuIntegration`: wraps KOReader's `genPanelZoomMenu` and inserts our sections. In order:
-  1. Reading direction
-  2. Next panel tap zone
-  3. Standard panel settings
-  4. Zoom settings
-  5. Panel Refresh settings
-  6. Other Settings
-  7. Experimental features (its gutter submenu comes from `GutterIntegration.menu`)
-  8. Reset
+- `setupPanelZoomMenuIntegration`: wraps KOReader's `genPanelZoomMenu` and inserts `settingsMenu()` at its top. In order:
+  1. Panel view: direction, tap side, 4-koma, auto-start, full page before/after
+  2. Panel display: adjacent content, padding, screen refresh
+  3. Gestures: zoom, rotation, corner taps
+  4. Panel detection: detector (with fallback), gutter tuning, developer options. Comes from `GutterIntegration.menu`.
+  5. Reset
+- Helpers: `toggleEntry` (checkbox) and `radioEntry` ("Title: value" entry, using `radioMenu`). Both save, and take an `on_change` callback.
+- Options with `help_text` get " ⓘ" added to their label automatically (both helpers). Their submenu ends with `helpHint()`, a greyed "ⓘ Long-press for details" row. `withHelpHint(entry)` adds that row.
+- `loadSavedSettings` maps keys from older settings files once (refresh booleans, rotation booleans, `experimental_gutter_detection_enabled`).
 
 ## Adding an option
 
 1. **Default:** add `my_option = <default>, -- what it does` to `USER_SETTINGS`. It is then loaded, saved and reset automatically, and read as `self.my_option`.
-2. **Menu entry:** add it to the right section's `sub_item_table` in `setupPanelZoomMenuIntegration`:
+2. **Menu entry:** add it to the right section in `settingsMenu`:
    ```lua
-   {
-       text = _("My option"),
-       checked_func = function() return self.my_option end,
-       callback = function()
-           self.my_option = not self.my_option
-           self:savePluginSettings()
-       end,
-   },
+   self:toggleEntry(_("My option"), "my_option"),
+   self:radioEntry(_("My choice"), "my_choice", {
+       { text = _("First"), value = "a" },
+       { text = _("Second (longer label)"), short = _("Second"), value = "b" },
+   }, on_change),
    ```
-   For a choice between values, use one entry per value, with `checked_func` comparing the value (see Reading direction).
+   Dependent entries get `enabled_func` through the last `extra` argument. Explanations go in `help_text` (long-press).
+   When renaming or merging a saved key, map the old one in `loadSavedSettings`.
 3. **Options that change detection or panel order:** add the option to `_detectionCacheKey`, and call `self:invalidatePanelCache()` in its callback.
 4. **Options an open viewer must see right away:** read `self.my_option` when it's used (in a callback, as `onQuickMenuTap` does), not when the viewer is created.
 5. **Gutter detector options:** put the menu entry in `GutterIntegration.menu`, and pass the value to the detector in `GutterIntegration.options`.

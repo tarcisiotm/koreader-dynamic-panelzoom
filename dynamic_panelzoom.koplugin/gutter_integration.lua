@@ -1,8 +1,8 @@
 --[[
-Glue between the plugin (main.lua) and the experimental gutter panel detector
+Glue between the plugin (main.lua) and the gutter panel detector
 (gutter_panel_detector.lua): setting presets, detector options, the decision whether the
 gutter result is used, replaced by the full page, or handed to the classic detector, and the
-"Gutter detection options" menu.
+"Panel detection" menu.
 
 main.lua keeps the setting defaults, the cache key, the classic detector, reading-order
 sorting and the full-page before/after entries.
@@ -96,72 +96,47 @@ function GutterIntegration.detect(document, pageno, options, fallback_enabled, d
     return boxes, info, "panels"
 end
 
---- The "Gutter detection options" sub-menu. `plugin` is the plugin object.
+--- The "Panel detection" sub-menu. `plugin` is the plugin object.
 function GutterIntegration.menu(plugin)
-    local function radioItems(setting, choices)
-        local items = {}
-        for _i, choice in ipairs(choices) do
-            table.insert(items, {
-                text = choice.text,
-                radio = true,
-                checked_func = function() return plugin[setting] == choice.value end,
-                callback = function()
-                    plugin[setting] = choice.value
-                    logger.info(string.format("DynamicPanelZoom: %s set to %s", setting, choice.value))
-                    plugin:invalidatePanelCache()
-                    plugin:savePluginSettings()
-                end,
-            })
-        end
-        return items
+    local redetect = function() plugin:invalidatePanelCache() end
+    local function isGutter() return plugin.panel_detector == "gutter" end
+    local function onlyForGutter(entry)
+        entry.enabled_func = isGutter
+        return entry
     end
 
+    -- Detector choice, then (below a separator) the fallback that only applies to the gutter detector
+    local detector = plugin:radioEntry(_("Detector"), "panel_detector", {
+        { text = _("Gutters (finds the gaps between panels)"), short = _("Gutters"), value = "gutter" },
+        { text = _("Classic (KOReader's detector)"), short = _("Classic"), value = "classic", separator = true },
+    }, redetect, { separator = true })
+    table.insert(detector.sub_item_table, onlyForGutter(plugin:toggleEntry(_("Fall back to classic detector"),
+        "gutter_fallback_enabled", redetect, {
+        help_text = _("When the gutter detector finds one panel or fewer, also run the classic detector and use whichever finds more panels."),
+    })))
+
     return {
-        {
-            text = _("Show detected panels (debug)"),
-            checked_func = function() return plugin.gutter_debug_overlay_enabled end,
-            callback = function()
-                plugin.gutter_debug_overlay_enabled = not plugin.gutter_debug_overlay_enabled
-                plugin:savePluginSettings()
-            end,
-        },
-        {
-            text = _("Save analysis images (debug)"),
-            help_text = _("Saves each newly analysed page as debug_page_<n>.png in the plugin folder, to reproduce a detection problem. Leave off for normal reading."),
-            checked_func = function() return plugin.gutter_save_debug_images end,
-            callback = function()
-                plugin.gutter_save_debug_images = not plugin.gutter_save_debug_images
+        plugin:withHelpHint(detector),
+        onlyForGutter(plugin:radioEntry(_("Sensitivity"), "gutter_sensitivity", {
+            { text = _("Low (merge more)"), short = _("Low"), value = "low" },
+            { text = _("Normal"), value = "normal" },
+            { text = _("High (split more)"), short = _("High"), value = "high" },
+        }, redetect)),
+        onlyForGutter(plugin:radioEntry(_("Resolution"), "gutter_resolution", {
+            { text = _("Fast"), value = "fast" },
+            { text = _("Balanced"), value = "balanced" },
+            { text = _("Precise"), value = "precise" },
+        }, redetect, { separator = true })),
+        onlyForGutter(plugin:withHelpHint({
+            text = _("Developer options"),
+            sub_item_table = {
+                plugin:toggleEntry(_("Show detected panels"), "gutter_debug_overlay_enabled"),
                 -- Re-analyse pages so images are saved for pages already in the cache
-                plugin:invalidatePanelCache()
-                plugin:savePluginSettings()
-            end,
-        },
-        {
-            text = _("Sensitivity"),
-            sub_item_table = radioItems("gutter_sensitivity", {
-                { text = _("Low (merge more)"), value = "low" },
-                { text = _("Normal"), value = "normal" },
-                { text = _("High (split more)"), value = "high" },
-            }),
-        },
-        {
-            text = _("Resolution"),
-            sub_item_table = radioItems("gutter_resolution", {
-                { text = _("Fast"), value = "fast" },
-                { text = _("Balanced"), value = "balanced" },
-                { text = _("Precise"), value = "precise" },
-            }),
-        },
-        {
-            text = _("Fall back to classic detector"),
-            help_text = _("When the gutter detector finds one panel or fewer, also run the classic detector and use whichever finds more panels."),
-            checked_func = function() return plugin.gutter_fallback_enabled end,
-            callback = function()
-                plugin.gutter_fallback_enabled = not plugin.gutter_fallback_enabled
-                plugin:invalidatePanelCache()
-                plugin:savePluginSettings()
-            end,
-        },
+                plugin:toggleEntry(_("Save analysis images"), "gutter_save_debug_images", redetect, {
+                    help_text = _("Saves each newly analysed page as debug_page_<n>.png in the plugin folder, to reproduce a detection problem. Leave off for normal reading."),
+                }),
+            },
+        })),
     }
 end
 

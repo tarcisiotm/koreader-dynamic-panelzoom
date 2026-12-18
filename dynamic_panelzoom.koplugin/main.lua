@@ -29,14 +29,11 @@ local USER_SETTINGS = {
     display_full_page_before = false,   -- Show full page before showing the first panel
     display_full_page_after = false,   -- Show full page after showing the last panel
     two_finger_rotation_enabled = false,   -- Enables rotating the panel with a two finger gesture
-    two_finger_rotation_clockwise = true,   -- Default two finger rotation direction
-    two_finger_rotation_counterclockwise = false,   -- Default two finger rotation direction
-    refresh_type_ui = true, -- Default refresh type, avoid flashing
-    refresh_type_flash_ui = false, -- Flash UI refresh Type (slower)
-    refresh_type_full = false, -- Full refresh type (slowest)
+    two_finger_rotation_direction = "cw", -- cw / ccw
+    refresh_mode = "ui", -- ui (fast) / flashui (less ghosting) / full (slowest)
     progress_tap_enabled = false, -- Shows a tooltip with the current book progress
     quick_menu_tap_enabled = true, -- Bottom-right tap in the panel viewer opens the quick menu (status + Continuous Reading Mode)
-    experimental_gutter_detection_enabled = false, -- Detect panels by their gutters (gutter_panel_detector.lua)
+    panel_detector = "gutter", -- gutter (gutter_panel_detector.lua) / classic (KOReader's detector)
     gutter_debug_overlay_enabled = false, -- Show the detected panels on the full page after each analysis
     gutter_save_debug_images = false, -- Save each analysed page as debug_page_<n>.png in the plugin folder
     gutter_sensitivity = "normal", -- low / normal / high: how readily panels are split when art crosses a gutter
@@ -54,7 +51,6 @@ local PanelZoomIntegration = WidgetContainer:extend{
     last_page_seen = -1,
     tap_navigation_enabled = true,
     tap_zones = { left = 0.3, right = 0.7 },
-    refresh_mode = "ui", -- default refresh mode that avoid overly flashing the screen
     _panel_cache = {}, -- Cache JSON per document
     _preloaded_image = nil, -- Pre-rendered next panel
     _preloaded_panel_index = nil, -- Index of preloaded panel
@@ -98,6 +94,18 @@ function PanelZoomIntegration:loadSavedSettings()
         saved_settings = json.decode(content) or {}
     end
 
+    -- Settings files from older versions: map the old keys once (the next save drops them)
+    local s = saved_settings
+    if s.refresh_mode == nil and (s.refresh_type_full or s.refresh_type_flash_ui) then
+        s.refresh_mode = s.refresh_type_full and "full" or "flashui"
+    end
+    if s.two_finger_rotation_direction == nil and s.two_finger_rotation_clockwise == false then
+        s.two_finger_rotation_direction = "ccw"
+    end
+    if s.panel_detector == nil and s.experimental_gutter_detection_enabled ~= nil then
+        s.panel_detector = s.experimental_gutter_detection_enabled and "gutter" or "classic"
+    end
+
     for key, default_value in pairs(USER_SETTINGS) do
         if saved_settings[key] ~= nil then
             self[key] = saved_settings[key]
@@ -105,8 +113,6 @@ function PanelZoomIntegration:loadSavedSettings()
             self[key] = default_value
         end
     end
-
-    self:getRefreshModeFromSettings()
 end
 
 function PanelZoomIntegration:resetSettingsToDefault()
@@ -129,8 +135,6 @@ function PanelZoomIntegration:resetSettingsToDefault()
                 text = _("Restored default settings successfully!"),
                 timeout = 2,
             })
-
-            self:getRefreshModeFromSettings()
         end,
         cancel_callback = function()
             UIManager:close(reset_dialog)
@@ -702,7 +706,9 @@ function PanelZoomIntegration:closeViewer()
         if UIManager.currently_scrolling then
             UIManager.currently_scrolling = false
         end
-        UIManager:close(self._current_imgviewer)
+        -- Refresh the whole screen: without a refresh type the reader is repainted but the
+        -- e-ink keeps the panel, which only shows through where a later toast refreshes
+        UIManager:close(self._current_imgviewer, self.refresh_mode == "full" and "full" or "flashui")
         self._current_imgviewer = nil
         self:cleanupPreloadedImage()
         -- Restore OCR when panel viewer is closed
@@ -1181,7 +1187,7 @@ function PanelZoomIntegration:importToggleZoomPanels()
     
     logger.info(string.format("DynamicPanelZoom: Analyzing page %d for %s panels dynamically", page_idx, reading_dir))
     self._last_detection_info = nil
-    if self.experimental_gutter_detection_enabled then
+    if self.panel_detector == "gutter" then
         self.current_panels = self:analyzePageForPanelsGutter(page_idx)
     else
         self.current_panels = self:analyzePageForPanels(page_idx)
@@ -1210,7 +1216,7 @@ end
 -- Shows the debug overlay for the current page's panels, whether they were just
 -- detected or came from the cache.
 function PanelZoomIntegration:maybeShowPanelDebugOverlay(pageno)
-    if not (self.experimental_gutter_detection_enabled and self.gutter_debug_overlay_enabled) then return end
+    if not (self.panel_detector == "gutter" and self.gutter_debug_overlay_enabled) then return end
     local info = self._detection_info_by_panels and self._detection_info_by_panels[self.current_panels]
     if info then
         info.cached = info.shown_once or nil
@@ -1223,7 +1229,7 @@ end
 function PanelZoomIntegration:_detectionCacheKey()
     return table.concat({
         self:getEffectiveReadingDirection(),
-        self.experimental_gutter_detection_enabled and "gutter" or "classic",
+        self.panel_detector == "gutter" and "gutter" or "classic",
         tostring(self.gutter_sensitivity),
         tostring(self.gutter_resolution),
         tostring(self.gutter_fallback_enabled),
@@ -1557,7 +1563,7 @@ function PanelZoomIntegration:analyzePageForPanels(pageno)
     return panels
 end
 
--- Experimental: detect panels from the gutters (see gutter_panel_detector.lua).
+-- Detect panels from the gutters (see gutter_panel_detector.lua).
 -- Falls back to the classic detector if it fails, finds nothing, or (when enabled)
 -- finds only one panel while the classic detector finds more.
 function PanelZoomIntegration:analyzePageForPanelsGutter(pageno)
@@ -1923,7 +1929,8 @@ function PanelZoomIntegration:displayCurrentPanel(panel_override)
             self:closeViewer()
             -- Restore OCR when panel viewer is closed
             self:restoreOCR()
-            self:showPanelViewTooltip(false)
+            -- After the page is back on screen, so the toast is drawn on top of it
+            UIManager:nextTick(function() self:showPanelViewTooltip(false) end)
         end,
         onHold = function()
             self:switchToZoomMode()
@@ -2002,7 +2009,7 @@ function PanelZoomIntegration:toggleRotation()
     local current = Screen:getRotationMode()
 
     local direction
-    if self.two_finger_rotation_clockwise then
+    if self.two_finger_rotation_direction ~= "ccw" then
         direction = Screen.DEVICE_ROTATED_CLOCKWISE
     else
         direction = Screen.DEVICE_ROTATED_COUNTER_CLOCKWISE
@@ -2231,416 +2238,182 @@ function PanelZoomIntegration:switchToZoomModeAtBox(ges)
     return true
 end
 
-function PanelZoomIntegration:setStandardMarginPercent(percent)
-    self.standard_margin_percent = percent
-    self:savePluginSettings()
+-- Marks options that show help on long-press (helpHint explains it)
+local HELP_MARK = " ⓘ"
+
+-- Radio sub-menu for a setting with fixed choices ({ text, value, help_text, separator })
+function PanelZoomIntegration:radioMenu(setting, choices, on_change)
+    local items = {}
+    for _i, choice in ipairs(choices) do
+        table.insert(items, {
+            text = choice.help_text and choice.text .. HELP_MARK or choice.text,
+            help_text = choice.help_text,
+            separator = choice.separator,
+            radio = true,
+            checked_func = function() return self[setting] == choice.value end,
+            callback = function()
+                self[setting] = choice.value
+                logger.info(string.format("DynamicPanelZoom: %s set to %s", setting, tostring(choice.value)))
+                if on_change then on_change() end
+                self:savePluginSettings()
+            end,
+        })
+    end
+    return items
 end
 
-function PanelZoomIntegration:setZoomMarginPercent(percent)
-    self.zoom_margin_percent = percent
-    self:savePluginSettings()
+-- "Title: <current choice>" entry opening a radioMenu; `extra` fields are copied onto the entry
+function PanelZoomIntegration:radioEntry(title, setting, choices, on_change, extra)
+    local entry = {
+        text_func = function()
+            for _i, choice in ipairs(choices) do
+                if self[setting] == choice.value then
+                    return title .. ": " .. (choice.short or choice.text)
+                end
+            end
+            return title
+        end,
+        sub_item_table = self:radioMenu(setting, choices, on_change),
+    }
+    for k, v in pairs(extra or {}) do entry[k] = v end
+    return entry
 end
 
-function PanelZoomIntegration:setZoomInitialScale(scale)
-    self.zoom_initial_scale = scale
-    self:savePluginSettings()
+-- Checkbox entry for a boolean setting; `extra` fields are copied onto the entry
+function PanelZoomIntegration:toggleEntry(text, setting, on_change, extra)
+    local entry = {
+        text = text,
+        checked_func = function() return self[setting] end,
+        callback = function()
+            self[setting] = not self[setting]
+            logger.info(string.format("DynamicPanelZoom: %s set to %s", setting, tostring(self[setting])))
+            if on_change then on_change() end
+            self:savePluginSettings()
+        end,
+    }
+    for k, v in pairs(extra or {}) do entry[k] = v end
+    if entry.help_text then entry.text = text .. HELP_MARK end
+    return entry
 end
 
--- Integrate reading direction options into existing panel zoom menu
-function PanelZoomIntegration:setupPanelZoomMenuIntegration()
-    -- Store original genPanelZoomMenu function
-    if not self._original_genPanelZoomMenu and self.ui.highlight and self.ui.highlight.genPanelZoomMenu then
-        self._original_genPanelZoomMenu = self.ui.highlight.genPanelZoomMenu
-        
-        -- Override genPanelZoomMenu to include our reading direction options
-        self.ui.highlight.genPanelZoomMenu = function()
-            local menu_items = self._original_genPanelZoomMenu(self.ui.highlight)
-            
-            -- Add reading direction submenu at the beginning
-            table.insert(menu_items, 1, {
-                text = _("Reading direction"),
-                sub_item_table = {
-                    {
-                        text = _("Left-to-Right (LTR)"),
-                        checked_func = function()
-                            return self.reading_direction_override == "ltr" or self.reading_direction_override == nil
-                        end,
-                        callback = function()
-                            self.reading_direction_override = "ltr"
-                            logger.info("DynamicPanelZoom: Reading direction override set to LTR")
-                            self:invalidatePanelCache()
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Right-to-Left (RTL)"),
-                        checked_func = function()
-                            return self.reading_direction_override == "rtl"
-                        end,
-                        callback = function()
-                            self.reading_direction_override = "rtl"
-                            logger.info("DynamicPanelZoom: Reading direction override set to RTL")
-                            self:invalidatePanelCache()
-                            self:savePluginSettings()
-                        end,
-                    },
-                },
-                separator = true,
-            })
+-- Greyed last row of a submenu whose options have help_text, so users know long-press shows it
+function PanelZoomIntegration:helpHint()
+    return { text = "ⓘ " .. _("Long-press for details"), enabled_func = function() return false end }
+end
 
-            -- Add Tap Zone settings
-            table.insert(menu_items, 2, {
-                text = _("Next panel tap zone"),
-                sub_item_table = {
-                    {
-                        text = _("Auto (based on reading direction)"),
-                        checked_func = function() return self.panelzoom_tap_forward_zone == "auto" end,
-                        callback = function()
-                            self.panelzoom_tap_forward_zone = "auto"
-                            logger.info("DynamicPanelZoom: Tap forward zone set to auto")
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Left side"),
-                        checked_func = function() return self.panelzoom_tap_forward_zone == "left" end,
-                        callback = function()
-                            self.panelzoom_tap_forward_zone = "left"
-                            logger.info("DynamicPanelZoom: Tap forward zone set to left")
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Right side"),
-                        checked_func = function() return self.panelzoom_tap_forward_zone == "right" end,
-                        callback = function()
-                            self.panelzoom_tap_forward_zone = "right"
-                            logger.info("DynamicPanelZoom: Tap forward zone set to right")
-                            self:savePluginSettings()
-                        end,
-                    },
-                },
-                separator = true,
-            })
+-- Ends a radioEntry's submenu with a separator and helpHint(); returns the entry
+function PanelZoomIntegration:withHelpHint(entry)
+    local items = entry.sub_item_table
+    items[#items].separator = true
+    table.insert(items, self:helpHint())
+    return entry
+end
 
-            -- Add Standard Panel options
-            table.insert(menu_items, 3, {
-                text = _("Standard panel settings"),
-                sub_item_table = {
-                    {
-                        text = _("Show adjacent page content"),
-                        checked_func = function() return self.show_adjacent_panels end,
-                        callback = function()
-                            self.show_adjacent_panels = not self.show_adjacent_panels
-                            self:refreshCurrentPanelIfActive()
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Padding around panel"),
-                        sub_item_table = {
-                            {
-                                text = _("0% (None)"),
-                                checked_func = function() return self.standard_margin_percent == 0.0 end,
-                                callback = function() self:setStandardMarginPercent(0.0) end,
-                            },
-                            {
-                                text = _("2% (Tight)"),
-                                checked_func = function() return self.standard_margin_percent == 0.02 end,
-                                callback = function() self:setStandardMarginPercent(0.02) end,
-                            },
-                            {
-                                text = _("5% (Normal)"),
-                                checked_func = function() return self.standard_margin_percent == 0.05 end,
-                                callback = function() self:setStandardMarginPercent(0.05) end,
-                            },
-                            {
-                                text = _("10% (Wide)"),
-                                checked_func = function() return self.standard_margin_percent == 0.10 end,
-                                callback = function() self:setStandardMarginPercent(0.10) end,
-                            },
-                        }
-                    },
-                    {
-                        text = _("Display full page before first panel"),
-                        checked_func = function() return self.display_full_page_before end,
-                        callback = function()
-                            self.display_full_page_before = not self.display_full_page_before
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Display full page after last panel"),
-                        checked_func = function() return self.display_full_page_after end,
-                        callback = function()
-                            self.display_full_page_after = not self.display_full_page_after
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Rotate panel with two finger gesture options"),
-                        sub_item_table = {
-                            {
-                                text = _("Rotate panel with two finger gesture"),
-                                checked_func = function() return self.two_finger_rotation_enabled end,
-                                callback = function()
-                                    self.two_finger_rotation_enabled = not self.two_finger_rotation_enabled
-                                    self:savePluginSettings()
-                                end,
-                            },
-                            {
-                                text = _("Two Finger gesture rotates clockwise"),
-                                checked_func = function() return self.two_finger_rotation_clockwise end,
-                                callback = function()
-                                    self.two_finger_rotation_clockwise = not self.two_finger_rotation_clockwise
-                                    self.two_finger_rotation_counterclockwise = not self.two_finger_rotation_clockwise
-                                    self:savePluginSettings()
-                                end,
-                            },
-                            {
-                                text = _("Two Finger gesture rotates counter-clockwise"),
-                                checked_func = function() return self.two_finger_rotation_counterclockwise end,
-                                callback = function()
-                                    self.two_finger_rotation_counterclockwise = not self.two_finger_rotation_counterclockwise
-                                    self.two_finger_rotation_clockwise = not self.two_finger_rotation_counterclockwise
-                                    self:savePluginSettings()
-                                end,
-                            }
-                        }
-                    }
-                },
-                separator = true,
-            })
-            
-            -- Add Free Zoom options
-            table.insert(menu_items, 4, {
-                text = _("Zoom settings"),
-                sub_item_table = {
-                    {
-                        text = _("Spread-to-Zoom"),
-                        checked_func = function() return self.zoom_spread_gesture_enabled end,
-                        callback = function()
-                            self.zoom_spread_gesture_enabled = not self.zoom_spread_gesture_enabled
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Hold-to-Zoom padding"),
-                        sub_item_table = {
-                            {
-                                text = _("2% (Tight)"),
-                                checked_func = function() return self.zoom_margin_percent == 0.02 end,
-                                callback = function() self:setZoomMarginPercent(0.02) end,
-                            },
-                            {
-                                text = _("5% (Normal)"),
-                                checked_func = function() return self.zoom_margin_percent == 0.05 end,
-                                callback = function() self:setZoomMarginPercent(0.05) end,
-                            },
-                            {
-                                text = _("10% (Wide)"),
-                                checked_func = function() return self.zoom_margin_percent == 0.10 end,
-                                callback = function() self:setZoomMarginPercent(0.10) end,
-                            },
-                            {
-                                text = _("20% (Context)"),
-                                checked_func = function() return self.zoom_margin_percent == 0.20 end,
-                                callback = function() self:setZoomMarginPercent(0.20) end,
-                            },
-                        }
-                    },
-                    {
-                        text = _("Initial zoom level"),
-                        sub_item_table = {
-                            {
-                                text = _("Fit to screen (1.0x)"),
-                                checked_func = function() return self.zoom_initial_scale == 1.0 end,
-                                callback = function() self:setZoomInitialScale(1.0) end,
-                            },
-                            {
-                                text = _("Slight Zoom (1.2x)"),
-                                checked_func = function() return self.zoom_initial_scale == 1.2 end,
-                                callback = function() self:setZoomInitialScale(1.2) end,
-                            },
-                            {
-                                text = _("Medium Zoom (1.5x)"),
-                                checked_func = function() return self.zoom_initial_scale == 1.5 end,
-                                callback = function() self:setZoomInitialScale(1.5) end,
-                            },
-                            {
-                                text = _("Heavy Zoom (2.0x)"),
-                                checked_func = function() return self.zoom_initial_scale == 2.0 end,
-                                callback = function() self:setZoomInitialScale(2.0) end,
-                            },
-                        }
-                    },
-                },
-                separator = true,
-            })
-
-            -- Add Panel Refresh options
-            table.insert(menu_items, 5, {
-                text = _("Panel Refresh settings"),
-                sub_item_table = {
-                    {
-                        text = _("UI (Default)"),
-                        checked_func = function() return self.refresh_type_ui end,
-                        callback = function() 
-                            self.refresh_type_ui = true
-                            self.refresh_type_flash_ui = false
-                            self.refresh_type_full = false
-                            self:setRefreshMode("ui")
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Flash UI - Less Ghosting"),
-                        checked_func = function() return self.refresh_type_flash_ui end,
-                        callback = function() 
-                            self.refresh_type_ui = false
-                            self.refresh_type_flash_ui = true
-                            self.refresh_type_full = false
-                            self:setRefreshMode("flashui")
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Full Refresh - Slowest"),
-                        checked_func = function() return self.refresh_type_full end,
-                        callback = function() 
-                            self.refresh_type_ui = false
-                            self.refresh_type_flash_ui = false
-                            self.refresh_type_full = true
-                            self:setRefreshMode("full")
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Information about these options."),
-                        keep_menu_open = true,
-                        callback = function()
-                            UIManager:show(InfoMessage:new{
-                                text = _([[
-UI (Default): Fastest, no screen flash. May leave faint ghosting from the previous panel on some devices.
-
-Flash UI - Less Ghosting: Adds a quick full-screen flash before drawing the new panel, clearing most ghosting with only a small speed cost.
-
-Full Refresh - Slowest: The strongest screen clear. Eliminates ghosting completely but is the slowest option.]]),
-                            })
-                        end,
-                    },
-                },
-                separator = true,
-            })
-            
-            -- Add other settings
-            table.insert(menu_items, 6, {
-                text = _("Other Settings"),
-                sub_item_table = {
-                    {
-                        text = _("Open comics in panel view"),
-                        checked_func = function() return self.auto_start_panel_view end,
-                        callback = function()
-                            self.auto_start_panel_view = not self.auto_start_panel_view
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Also open PDFs in panel view"),
-                        enabled_func = function() return self.auto_start_panel_view end,
-                        checked_func = function() return self.auto_start_pdf end,
-                        callback = function()
-                            self.auto_start_pdf = not self.auto_start_pdf
-                            self:savePluginSettings()
-                        end,
-                        separator = true,
-                    },
-                    {
-                        text = _("Show progress on top right tap"),
-                        checked_func = function() return self.progress_tap_enabled end,
-                        callback = function()
-                            self.progress_tap_enabled = not self.progress_tap_enabled
-                            logger.info("DynamicPanelZoom: Progress Tap Enabled to " .. tostring(self.progress_tap_enabled))
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Show quick menu on bottom right tap"),
-                        checked_func = function() return self.quick_menu_tap_enabled end,
-                        callback = function()
-                            self.quick_menu_tap_enabled = not self.quick_menu_tap_enabled
-                            logger.info("DynamicPanelZoom: Quick menu tap enabled: " .. tostring(self.quick_menu_tap_enabled))
-                            self:savePluginSettings()
-                        end,
-                    },
-                },
-                separator = true,
-            })
-
-            -- Add Experimental features
-            table.insert(menu_items, 7, {
-                text = _("Experimental features"),
-                sub_item_table = {
-                    {
-                        text = _("Yonkoma (4koma) layout"),
-                        checked_func = function() return self.yonkoma_mode_enabled end,
-                        callback = function()
-                            self.yonkoma_mode_enabled = not self.yonkoma_mode_enabled
-                            logger.info("DynamicPanelZoom: Yonkoma mode set to " .. tostring(self.yonkoma_mode_enabled))
-                            self:invalidatePanelCache()
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Gutter-based panel detection"),
-                        checked_func = function() return self.experimental_gutter_detection_enabled end,
-                        callback = function()
-                            self.experimental_gutter_detection_enabled = not self.experimental_gutter_detection_enabled
-                            logger.info("DynamicPanelZoom: Gutter detection set to " .. tostring(self.experimental_gutter_detection_enabled))
-                            self:invalidatePanelCache()
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Gutter detection options"),
-                        enabled_func = function() return self.experimental_gutter_detection_enabled end,
-                        sub_item_table_func = function()
-                            return GutterIntegration.menu(self)
-                        end,
-                    },
-                },
-                separator = true,
-            })
-
-            -- Add Reset defaults option
-            table.insert(menu_items, 8, {
-                text = _("Reset PanelZoom settings to default"),
-                callback = function()
-                    self:resetSettingsToDefault()
-                end,
-                separator = true,
-            })
-            
-            return menu_items
+-- The plugin's settings, inserted at the top of KOReader's Panel zoom menu
+function PanelZoomIntegration:settingsMenu()
+    local redetect = function() self:invalidatePanelCache() end
+    local function percentChoices(values)
+        local choices = {}
+        for _i, v in ipairs(values) do
+            table.insert(choices, { text = v == 0 and _("None") or string.format("%d%%", math.floor(v * 100 + 0.5)), value = v })
         end
-        
-        logger.info("DynamicPanelZoom: Integrated reading direction options into panel zoom menu")
+        return choices
     end
+
+    return {
+        {
+            text = _("Panel view"),
+            sub_item_table = {
+                self:radioEntry(_("Reading direction"), "reading_direction_override", {
+                    { text = _("Left to right"), value = "ltr" },
+                    { text = _("Right to left"), value = "rtl" },
+                }, redetect),
+                self:radioEntry(_("Next panel tap side"), "panelzoom_tap_forward_zone", {
+                    { text = _("Auto (from reading direction)"), short = _("Auto"), value = "auto" },
+                    { text = _("Left"), value = "left" },
+                    { text = _("Right"), value = "right" },
+                }),
+                self:toggleEntry(_("4-koma (read column by column)"), "yonkoma_mode_enabled", redetect,
+                    { separator = true }),
+                self:toggleEntry(_("Open comics in panel view"), "auto_start_panel_view"),
+                self:toggleEntry(_("Also open PDFs in panel view"), "auto_start_pdf", nil, {
+                    enabled_func = function() return self.auto_start_panel_view end,
+                    separator = true,
+                }),
+                self:toggleEntry(_("Show full page before first panel"), "display_full_page_before"),
+                self:toggleEntry(_("Show full page after last panel"), "display_full_page_after"),
+            },
+        },
+        {
+            text = _("Panel display"),
+            sub_item_table = {
+                self:toggleEntry(_("Show adjacent page content"), "show_adjacent_panels",
+                    function() self:refreshCurrentPanelIfActive() end, {
+                    help_text = _("Widens each panel to the shape of the screen, showing the page around it instead of empty space."),
+                }),
+                self:radioEntry(_("Padding around panel"), "standard_margin_percent",
+                    percentChoices({ 0.0, 0.02, 0.05, 0.10 })),
+                self:withHelpHint(self:radioEntry(_("Screen refresh"), "refresh_mode", {
+                    { text = _("Fast"), value = "ui",
+                      help_text = _("Fast (UI): fastest, no screen flash. May leave faint ghosting from the previous panel on some devices.") },
+                    { text = _("Less ghosting"), value = "flashui",
+                      help_text = _("Less ghosting (Flash UI): adds a quick full-screen flash before drawing the new panel, clearing most ghosting with only a small speed cost.") },
+                    { text = _("Full refresh"), value = "full",
+                      help_text = _("Full refresh (Full): the strongest screen clear. Removes ghosting completely but is the slowest option.") },
+                }, nil, { separator = true })),
+                self:helpHint(),
+            },
+        },
+        {
+            text = _("Gestures"),
+            sub_item_table = {
+                self:toggleEntry(_("Spread to zoom"), "zoom_spread_gesture_enabled"),
+                self:radioEntry(_("Hold to zoom padding"), "zoom_margin_percent",
+                    percentChoices({ 0.02, 0.05, 0.10, 0.20 })),
+                self:radioEntry(_("Hold to zoom start level"), "zoom_initial_scale", {
+                    { text = _("Fit to screen (1.0×)"), short = "1.0×", value = 1.0 },
+                    { text = "1.2×", value = 1.2 },
+                    { text = "1.5×", value = 1.5 },
+                    { text = "2.0×", value = 2.0 },
+                }, nil, { separator = true }),
+                self:toggleEntry(_("Rotate panel with two fingers"), "two_finger_rotation_enabled"),
+                self:radioEntry(_("Rotation direction"), "two_finger_rotation_direction", {
+                    { text = _("Clockwise"), value = "cw" },
+                    { text = _("Counter-clockwise"), value = "ccw" },
+                }, nil, {
+                    enabled_func = function() return self.two_finger_rotation_enabled end,
+                    separator = true,
+                }),
+                self:toggleEntry(_("Top-right tap shows progress"), "progress_tap_enabled"),
+                self:toggleEntry(_("Bottom-right tap opens quick menu"), "quick_menu_tap_enabled"),
+            },
+        },
+        {
+            text = _("Panel detection"),
+            sub_item_table_func = function() return GutterIntegration.menu(self) end,
+        },
+        {
+            text = _("Reset panel view settings"),
+            callback = function() self:resetSettingsToDefault() end,
+            separator = true,
+        },
+    }
 end
 
-function PanelZoomIntegration:setRefreshMode(refresh_mode)
-    self.refresh_mode = refresh_mode;
-end
-
-function PanelZoomIntegration:getRefreshModeFromSettings()
-    if self.refresh_type_full then
-        self:setRefreshMode("full")
-    elseif self.refresh_type_flash_ui then
-        self:setRefreshMode("flashui")
-    else
-        -- Default to "ui" (covers refresh_type_ui = true, or nothing set yet)
-        self:setRefreshMode("ui")
+-- Put the plugin's settings at the top of KOReader's Panel zoom menu
+function PanelZoomIntegration:setupPanelZoomMenuIntegration()
+    if self._original_genPanelZoomMenu or not (self.ui.highlight and self.ui.highlight.genPanelZoomMenu) then
+        return
     end
+    self._original_genPanelZoomMenu = self.ui.highlight.genPanelZoomMenu
+    self.ui.highlight.genPanelZoomMenu = function()
+        local menu_items = self._original_genPanelZoomMenu(self.ui.highlight)
+        for i, item in ipairs(self:settingsMenu()) do
+            table.insert(menu_items, i, item)
+        end
+        return menu_items
+    end
+    logger.info("DynamicPanelZoom: Integrated settings into panel zoom menu")
 end
 
 function PanelZoomIntegration:showProgressTooltip()
