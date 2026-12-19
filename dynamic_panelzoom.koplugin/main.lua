@@ -43,6 +43,7 @@ local USER_SETTINGS = {
     auto_start_panel_view = false, -- Open comic files (cbz, cbr, cb7, cbt) straight into panel view
     auto_start_pdf = false, -- ...and PDFs too (only while auto_start_panel_view is on)
     panel_view_message_enabled = true, -- Show "Panel view on / off" when panel view opens or closes
+    guide_shown = false, -- Set once the first-time guide (panel_guide.lua) has been shown
 }
 
 local PanelZoomIntegration = WidgetContainer:extend{
@@ -238,6 +239,24 @@ function PanelZoomIntegration:showPanelViewTooltip(on)
     })
 end
 
+-- Shows the guide to the tap areas and gestures. Returns whether it opened.
+function PanelZoomIntegration:showGuide()
+    local ok, err = pcall(function()
+        local PanelGuide = require("panel_guide")
+        UIManager:show(PanelGuide:new{
+            next_on_right = self:_nextIsOnRight(),
+            progress_enabled = self.progress_tap_enabled,
+            quick_menu_enabled = self.quick_menu_tap_enabled,
+            spread_enabled = self.zoom_spread_gesture_enabled,
+            rotation_enabled = self.two_finger_rotation_enabled,
+        })
+    end)
+    if not ok then
+        logger.warn("DynamicPanelZoom: Could not show the guide: " .. tostring(err))
+    end
+    return ok
+end
+
 local AUTO_START_SUFFIXES = { cbz = true, cbr = true, cb7 = true, cbt = true }
 
 -- Opens a comic straight into panel view (auto_start_panel_view), once per opening. Only
@@ -384,6 +403,13 @@ function PanelZoomIntegration:restoreOCR()
     end
 end
 
+-- Whether a tap on the right side moves to the next panel (otherwise the left side does)
+function PanelZoomIntegration:_nextIsOnRight()
+    local zone = self.panelzoom_tap_forward_zone
+    if zone == "left" or zone == "right" then return zone == "right" end
+    return self:getEffectiveReadingDirection() ~= "rtl"
+end
+
 -- Callback methods for PanelViewer
 -- Spatial navigation methods for PanelViewer
 function PanelZoomIntegration:handleTapRight()
@@ -392,23 +418,13 @@ function PanelZoomIntegration:handleTapRight()
     self._is_switching = true
     UIManager:scheduleIn(0.3, function() self._is_switching = false end)
     
-    local tap_forward_zone = self.panelzoom_tap_forward_zone or "auto"
     local reading_dir = self:getEffectiveReadingDirection()
     local is_rtl = reading_dir == "rtl"
     
     logger.info(string.format("DynamicPanelZoom: handleTapRight index=%d, is_rtl=%s, reading_dir=%s", 
         self.current_panel_index, tostring(is_rtl), reading_dir))
     
-    local intent_forward = false
-    if tap_forward_zone == "right" then
-        intent_forward = true
-    elseif tap_forward_zone == "left" then
-        intent_forward = false
-    else
-        intent_forward = not is_rtl
-    end
-    
-    if intent_forward then
+    if self:_nextIsOnRight() then
         -- Forward Flow
         -- Check preload first for Next
         if self._preloaded_image and self._preloaded_panel_index == self.current_panel_index + 1 then
@@ -445,23 +461,13 @@ function PanelZoomIntegration:handleTapLeft()
     self._is_switching = true
     UIManager:scheduleIn(0.3, function() self._is_switching = false end)
     
-    local tap_forward_zone = self.panelzoom_tap_forward_zone or "auto"
     local reading_dir = self:getEffectiveReadingDirection()
     local is_rtl = reading_dir == "rtl"
     
     logger.info(string.format("DynamicPanelZoom: handleTapLeft index=%d, is_rtl=%s, reading_dir=%s", 
         self.current_panel_index, tostring(is_rtl), reading_dir))
     
-    local intent_forward = false
-    if tap_forward_zone == "left" then
-        intent_forward = true
-    elseif tap_forward_zone == "right" then
-        intent_forward = false
-    else
-        intent_forward = is_rtl
-    end
-    
-    if intent_forward then
+    if not self:_nextIsOnRight() then
         -- Forward Flow
         -- Check preload first for Next
         if self._preloaded_image and self._preloaded_panel_index == self.current_panel_index + 1 then
@@ -2041,7 +2047,12 @@ function PanelZoomIntegration:displayCurrentPanel(panel_override)
     
     self:refreshPanelViewer(panel_viewer)
     logger.info("DynamicPanelZoom: New PanelViewer shown with flash-free refresh")
-    self:showPanelViewTooltip(true)
+    if not self.guide_shown and self:showGuide() then
+        self.guide_shown = true
+        self:savePluginSettings()
+    else
+        self:showPanelViewTooltip(true)
+    end
 
     -- Start preloading the next panel after a short delay
     UIManager:scheduleIn(0.2, function()
@@ -2427,7 +2438,13 @@ function PanelZoomIntegration:settingsMenu()
                 }),
                 self:toggleEntry(_("Show full page before first panel"), "display_full_page_before"),
                 self:toggleEntry(_("Show full page after last panel"), "display_full_page_after", nil, { separator = true }),
-                self:toggleEntry(_("Show \"Panel view on / off\" message"), "panel_view_message_enabled"),
+                self:toggleEntry(_("Show \"Panel view on / off\" message"), "panel_view_message_enabled", nil,
+                    { separator = true }),
+                {
+                    text = _("How to use panel view"),
+                    -- After the menu has closed, so the guide is drawn over the page
+                    callback = function() UIManager:nextTick(function() self:showGuide() end) end,
+                },
             },
         },
         {

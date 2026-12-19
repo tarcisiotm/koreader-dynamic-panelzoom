@@ -15,12 +15,14 @@ A KOReader plugin that replaces the built-in Panel Zoom with its own panel detec
 | `gutter_panel_detector.lua` | `GutterPanelDetector`: experimental detector that finds panels from the gutters between them. |
 | `gutter_separators.lua` | `GutterSeparators`: cuts art that crosses a gutter; used by the gutter detector. |
 | `gutter_integration.lua` | `GutterIntegration`: glue between `main.lua` and the gutter detector (presets, options, result checks, its menu). |
+| `panel_guide.lua` | `PanelGuide`: guide to the tap areas and gestures, drawn over the faded screen. Its area sizes must match `PanelViewer`'s. |
 | `panel_debug_overlay.lua` | `PanelDebugOverlay`: shows the detected panels on the whole page, for checking detection. |
 
 ## Main flows (all in `main.lua` unless noted)
 
 **Opening panel view**
 `onIntegratedPanelZoom` → `importToggleZoomPanels` (detect, or reuse the cache) → `displayCurrentPanel` → `PanelViewer`.
+The first time (`guide_shown`), `showGuide` opens `PanelGuide` on top. `_nextIsOnRight` decides which side is "next", for the guide and the taps.
 Auto-start (optional, comics): `onReaderReady` → `_scheduleAutoStart` (sets view mode page, fit full page) → `onIntegratedPanelZoom`.
 
 **Detection**
@@ -74,7 +76,7 @@ Hold → `switchToZoomMode`; spread → `switchToZoomModeAtBox`, which maps the 
 
 **Menu**
 - `setupPanelZoomMenuIntegration`: wraps KOReader's `genPanelZoomMenu` and inserts `settingsMenu()` at its top. In order:
-  1. Panel view: direction, tap side, 4-koma, auto-start, full page before/after, on/off message
+  1. Panel view: direction, tap side, 4-koma, auto-start, full page before/after, on/off message, guide
   2. Panel display: adjacent content, padding, screen refresh
   3. Gestures: zoom, rotation, corner taps
   4. Panel detection: detector (with fallback), gutter tuning, developer options. Comes from `GutterIntegration.menu`.
