@@ -108,8 +108,10 @@ local GutterPanelDetector = {
     slant_absorb = 8,       -- slanted-cut pieces narrower than this many lines (slivers at the region's
                             -- edge) join their neighbour (0 = off)...
     slant_absorb_frame = 0.8, -- ...and the cut then needs drawn frame lines this full on both sides
-    leaf_thin = true,       -- a leaf still in one piece is cut along a straight gutter only one line
+    leaf_thin = true,       -- the leaf split's pieces are cut along a straight gutter only one line
                             -- wide (thin at the analysis size) with frame lines along both sides
+    leaf_thin_fill = 0.2,   -- ...which may be this full (art crossing it)...
+    leaf_thin_frame = 0.9,  -- ...if the lines on both sides are at least this full
 }
 GutterPanelDetector.__index = GutterPanelDetector
 
@@ -758,7 +760,7 @@ end
 -- for as in the straight cut. A cut is accepted only if all pieces are panel-sized and the lines
 -- beside each gutter are drawn (frame lines). Each piece continues as a band: a copy of the mask
 -- holding only that piece's pixels. Returns true if it cut.
--- only_straight: try just a straight gutter one line wide (the last resort for a leaf, leaf_thin).
+-- only_straight: try just a straight gutter one line wide (the last resort for a piece, leaf_thin).
 function GutterPanelDetector:_slantedCut(mask, w, h, x0, y0, x1, y1, leaves, depth, gap_y, gap_x, min_w, min_h, only_straight)
     local rw, rh = x1 - x0, y1 - y0
     local floor = math.floor
@@ -838,13 +840,15 @@ function GutterPanelDetector:_slantedCut(mask, w, h, x0, y0, x1, y1, leaves, dep
             end
             -- Normal gutter thickness first, then a one-line gap (thin gutters lose a line to
             -- the slope rounding); the frame test below keeps that safe
-            -- (a straight one only one line wide: wider ones were tried by the straight cuts)
+            -- (a straight one only one line wide: wider ones were tried by the straight cuts; its
+            -- second try allows more art across the gutter, between almost solid frame lines)
             local segs, ok
-            for _, gp in ipairs(k == 0 and { 1 } or { gap, 1 }) do
-                segs = findSegments(prof, count, length, self.slant_fill, gp)
+            for try, gp in ipairs(k == 0 and { 1, 1 } or { gap, 1 }) do
+                local art = k == 0 and try == 2
+                segs = findSegments(prof, count, length, art and self.leaf_thin_fill or self.slant_fill, gp)
                 -- Slivers at the region's edge (bleed, a frame line's ragged end) join their
                 -- neighbour; the cut then needs strong frame lines on both sides
-                local frame = self.slant_frame
+                local frame = art and self.leaf_thin_frame or self.slant_frame
                 if self.slant_absorb > 0 and #segs > 1 then
                     local n0 = #segs
                     segs = absorbSmall(segs, self.slant_absorb, math.max(gp, gap), prof, length,
@@ -1786,22 +1790,20 @@ function GutterPanelDetector:detect(document, pageno)
         -- leaf[5]: the mask the leaf was found in (a band of it after a slanted cut)
         local lmask = leaf[5] or mask
         local parts = self:_splitLeaf(lmask, w, h, leaf, min_w, min_h)
-        if #parts == 1 and self.leaf_thin then
-            -- One panel so far: a straight gutter only one line wide with frame lines along both
-            -- sides still splits it (uses _dark and _black, so they are cleared after this loop)
+        for _, part in ipairs(parts) do
+            -- A straight gutter only one line wide with frame lines along both sides still splits
+            -- a piece (uses _dark and _black, so they are cleared after this loop)
             local sub = {}
-            if self:_slantedCut(lmask, w, h, leaf[1], leaf[2], leaf[3], leaf[4], sub, 0,
-                    gap_y, gap_x, min_w, min_h, true) then
-                parts = {}
+            if self.leaf_thin and self:_slantedCut(lmask, w, h, part[1], part[2], part[3], part[4],
+                    sub, 0, gap_y, gap_x, min_w, min_h, true) then
                 for _, l2 in ipairs(sub) do
                     for _, box in ipairs(self:_splitLeaf(l2[5] or lmask, w, h, l2, min_w, min_h)) do
-                        table.insert(parts, box)
+                        table.insert(pixel_boxes, box)
                     end
                 end
+            else
+                table.insert(pixel_boxes, part)
             end
-        end
-        for _, box in ipairs(parts) do
-            table.insert(pixel_boxes, box)
         end
     end
     self._black, black = nil, nil

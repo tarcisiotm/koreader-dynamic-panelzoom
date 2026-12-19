@@ -31,7 +31,7 @@ Auto-start (optional, comics): `onReaderReady` → `_scheduleAutoStart` (sets vi
 Results are sorted (`sortPanelsByReadingOrder`, with yonkoma support) and cached per document, settings key (`_detectionCacheKey`) and page.
 
 **Panel navigation**
-`handleTapRight` / `handleTapLeft` move to the next or previous panel. The next panel is preloaded (`preloadNextPanel`). At the end of a page, `changePage` → KOReader `PageUpdate` → `_onPageChangeComplete` → first panel of the new page (last panel when moving backward).
+`handleTapRight` / `handleTapLeft` move to the next or previous panel. The next panel is preloaded (`preloadNextPanel`). At the end of a page, `changePage` → KOReader `PageUpdate` → `_onPageChangeComplete` → first panel of the new page (last panel when moving backward). Half a second after a panel is shown (0.1 s on the last panel), `_prepareNextPage` detects the next page's panels into the cache and, on the last panel, renders its first panel into the tile cache, so a forward turn is quick. `_panelsForPage` works for any page; `cleanupPreloadedImage` cancels the pending work.
 
 **Rendering**
 `renderPageRegion` (render one region of a page) → `drawPagePartWithSettings` (fit, position, contrast). Then `refreshPanelViewer`, which does the gray clear-flash according to the refresh setting.
