@@ -14,6 +14,7 @@ A fork of [koreader-dynamic-panelzoom](https://github.com/JorgeTheFox/koreader-d
 - Continuous Reading Mode: pages side by side on one strip that you pan and zoom across, with fit height and fit two pages
 - Quick menu on a bottom-right tap: Go to page (KOReader's own dialog), full page peek, frontlight, screen refresh and Continuous Reading Mode
 - Reading progress on a top-right tap (optional)
+- A guide to the tap areas and gestures, shown the first time panel view opens. To see it again: Panel view -> How to use panel view
 - A short "Panel view on / off" toast when panel view opens or closes. On by default. To turn off: Panel view -> Show "Panel view on / off" message
 
 **Gestures**
