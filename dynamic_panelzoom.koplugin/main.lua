@@ -15,6 +15,7 @@ local DataStorage = require("datastorage")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Event = require("ui/event")
 local Blitbuffer = require("ffi/blitbuffer")
+local ffiUtil = require("ffi/util")
 local GutterIntegration = require("gutter_integration")
 
 local USER_SETTINGS = {
@@ -25,24 +26,24 @@ local USER_SETTINGS = {
     zoom_initial_scale = 1.2, -- Default 1.2x initial software scale for the free zoom mode
     zoom_spread_gesture_enabled = true,
     panelzoom_tap_forward_zone = "auto", -- auto, left, or right
-    experimental_panel_sorting_enabled = false,
     yonkoma_mode_enabled = false, -- Read 4koma pages column by column instead of row by row
     display_full_page_before = false,   -- Show full page before showing the first panel
     display_full_page_after = false,   -- Show full page after showing the last panel
     two_finger_rotation_enabled = false,   -- Enables rotating the panel with a two finger gesture
-    two_finger_rotation_clockwise = true,   -- Default two finger rotation direction
-    two_finger_rotation_counterclockwise = false,   -- Default two finger rotation direction
-    refresh_type_ui = true, -- Default refresh type, avoid flashing
-    refresh_type_flash_ui = false, -- Flash UI refresh Type (slower)
-    refresh_type_full = false, -- Full refresh type (slowest)
+    two_finger_rotation_direction = "cw", -- cw / ccw
+    refresh_mode = "ui", -- ui (fast) / flashui (less ghosting) / full (slowest)
     progress_tap_enabled = false, -- Shows a tooltip with the current book progress
     quick_menu_tap_enabled = true, -- Bottom-right tap in the panel viewer opens the quick menu (status + Continuous Reading Mode)
-    experimental_gutter_detection_enabled = false, -- Detect panels by their gutters (gutter_panel_detector.lua)
+    panel_detector = "gutter", -- gutter (gutter_panel_detector.lua) / classic (KOReader's detector)
     gutter_debug_overlay_enabled = false, -- Show the detected panels on the full page after each analysis
     gutter_save_debug_images = false, -- Save each analysed page as debug_page_<n>.png in the plugin folder
     gutter_sensitivity = "normal", -- low / normal / high: how readily panels are split when art crosses a gutter
     gutter_resolution = "balanced", -- fast / balanced / precise: analysis size of the page
     gutter_fallback_enabled = true, -- Try the classic detector when the gutter detector finds 1 panel or fewer
+    auto_start_panel_view = false, -- Open comic files (cbz, cbr, cb7, cbt) straight into panel view
+    auto_start_pdf = false, -- ...and PDFs too (only while auto_start_panel_view is on)
+    panel_view_message_enabled = true, -- Show "Panel view on / off" when panel view opens or closes
+    guide_shown = false, -- Set once the first-time guide (panel_guide.lua) has been shown
 }
 
 local PanelZoomIntegration = WidgetContainer:extend{
@@ -53,7 +54,6 @@ local PanelZoomIntegration = WidgetContainer:extend{
     last_page_seen = -1,
     tap_navigation_enabled = true,
     tap_zones = { left = 0.3, right = 0.7 },
-    refresh_mode = "ui", -- default refresh mode that avoid overly flashing the screen
     _panel_cache = {}, -- Cache JSON per document
     _preloaded_image = nil, -- Pre-rendered next panel
     _preloaded_panel_index = nil, -- Index of preloaded panel
@@ -97,6 +97,18 @@ function PanelZoomIntegration:loadSavedSettings()
         saved_settings = json.decode(content) or {}
     end
 
+    -- Settings files from older versions: map the old keys once (the next save drops them)
+    local s = saved_settings
+    if s.refresh_mode == nil and (s.refresh_type_full or s.refresh_type_flash_ui) then
+        s.refresh_mode = s.refresh_type_full and "full" or "flashui"
+    end
+    if s.two_finger_rotation_direction == nil and s.two_finger_rotation_clockwise == false then
+        s.two_finger_rotation_direction = "ccw"
+    end
+    if s.panel_detector == nil and s.experimental_gutter_detection_enabled ~= nil then
+        s.panel_detector = s.experimental_gutter_detection_enabled and "gutter" or "classic"
+    end
+
     for key, default_value in pairs(USER_SETTINGS) do
         if saved_settings[key] ~= nil then
             self[key] = saved_settings[key]
@@ -104,8 +116,6 @@ function PanelZoomIntegration:loadSavedSettings()
             self[key] = default_value
         end
     end
-
-    self:getRefreshModeFromSettings()
 end
 
 function PanelZoomIntegration:resetSettingsToDefault()
@@ -128,8 +138,6 @@ function PanelZoomIntegration:resetSettingsToDefault()
                 text = _("Restored default settings successfully!"),
                 timeout = 2,
             })
-
-            self:getRefreshModeFromSettings()
         end,
         cancel_callback = function()
             UIManager:close(reset_dialog)
@@ -157,7 +165,19 @@ function PanelZoomIntegration:init()
     self.onDocumentLoaded = function()
         self:checkAndIntegratePanelZoom()
     end
-    
+
+    -- Auto-start: open comics straight into panel view once the reader is ready
+    self.onReaderReady = function()
+        self:_scheduleAutoStart()
+    end
+    self.onCloseDocument = function()
+        if self._auto_start_fn then
+            UIManager:unschedule(self._auto_start_fn)
+            self._auto_start_fn = nil
+        end
+        self:_cancelPrepareNextPage()
+    end
+
     -- Page change handler: event-driven panel transitions
     -- KOReader dispatches PageUpdate as: handler(self, new_page_no, orig_mode)
     -- When _is_changing_page is true, the event was triggered by our changePage()
@@ -166,6 +186,10 @@ function PanelZoomIntegration:init()
     self.onPageUpdate = function(_, new_page_no)
         if self._is_changing_page then
             self:_onPageChangeComplete(new_page_no)
+        elseif self._current_imgviewer and not self._spread_viewer then
+            -- Moved by something else while the panel viewer is open (KOReader's Go to
+            -- dialog, skimming): show the new page's first panel
+            self:_followExternalPageChange()
         else
             self:checkAndIntegratePanelZoom()
         end
@@ -203,6 +227,83 @@ function PanelZoomIntegration:checkAndIntegratePanelZoom()
     self._json_available = true -- we fake it to keep the integration flag happy
     self:integrateWithPanelZoom()
     logger.info("DynamicPanelZoom: Auto-integration enabled")
+end
+
+-- Quick tooltip when panel view opens or closes
+function PanelZoomIntegration:showPanelViewTooltip(on)
+    if not self.panel_view_message_enabled then return end
+    UIManager:show(InfoMessage:new{
+        text = on and _("Panel view on") or _("Panel view off"),
+        timeout = 1,
+        toast = true, -- a tap closes it and still reaches the panel or page below
+    })
+end
+
+-- Shows the guide to the tap areas and gestures. Returns whether it opened.
+function PanelZoomIntegration:showGuide()
+    local ok, err = pcall(function()
+        local PanelGuide = require("panel_guide")
+        UIManager:show(PanelGuide:new{
+            next_on_right = self:_nextIsOnRight(),
+            progress_enabled = self.progress_tap_enabled,
+            quick_menu_enabled = self.quick_menu_tap_enabled,
+            spread_enabled = self.zoom_spread_gesture_enabled,
+            rotation_enabled = self.two_finger_rotation_enabled,
+        })
+    end)
+    if not ok then
+        logger.warn("DynamicPanelZoom: Could not show the guide: " .. tostring(err))
+    end
+    return ok
+end
+
+local AUTO_START_SUFFIXES = { cbz = true, cbr = true, cb7 = true, cbt = true }
+
+-- Opens a comic straight into panel view (auto_start_panel_view), once per opening. Only
+-- for comic archives (and PDFs with auto_start_pdf) in page mode; sets the reader to view
+-- mode page and fit full page first, as the plugin needs. Skips silently when anything else
+-- is on screen or the book is gone by then.
+function PanelZoomIntegration:_scheduleAutoStart()
+    if not self.auto_start_panel_view or self._auto_start_done then return end
+    local document = self.ui.document
+    if not document or not document.file or not self.ui.paging then return end
+    local suffix = (util.getFileNameSuffix(document.file) or ""):lower()
+    if not (AUTO_START_SUFFIXES[suffix] or (suffix == "pdf" and self.auto_start_pdf)) then return end
+    self._auto_start_done = true
+
+    if self.ui.view and self.ui.view.page_scroll then
+        logger.info("DynamicPanelZoom: Auto-start: switching to view mode page")
+        self.ui:handleEvent(Event:new("SetScrollMode", false))
+    end
+    if self.ui.zooming and self.ui.zooming.zoom_mode ~= "page" then
+        logger.info("DynamicPanelZoom: Auto-start: switching to fit full page")
+        self.ui:handleEvent(Event:new("SetZoomMode", "page"))
+    end
+
+    self._auto_start_fn = function()
+        self._auto_start_fn = nil
+        local reason
+        if not self.ui.document then
+            reason = "document closed"
+        elseif not self.integration_mode then
+            reason = "not integrated"
+        elseif self._current_imgviewer or self._spread_viewer then
+            reason = "viewer already open"
+        elseif UIManager.getTopmostVisibleWidget and UIManager:getTopmostVisibleWidget() ~= self.ui then
+            reason = "something else is on screen"
+        end
+        if reason then
+            logger.info("DynamicPanelZoom: Auto-start skipped: " .. reason)
+            return
+        end
+        logger.info("DynamicPanelZoom: Auto-start: opening panel view")
+        local ok, err = pcall(self.onIntegratedPanelZoom, self)
+        if not ok then
+            logger.warn("DynamicPanelZoom: Auto-start failed: " .. tostring(err))
+            self:closeViewer()
+        end
+    end
+    UIManager:scheduleIn(0.5, self._auto_start_fn)
 end
 
 -- Integrate with built-in Panel Zoom
@@ -302,6 +403,13 @@ function PanelZoomIntegration:restoreOCR()
     end
 end
 
+-- Whether a tap on the right side moves to the next panel (otherwise the left side does)
+function PanelZoomIntegration:_nextIsOnRight()
+    local zone = self.panelzoom_tap_forward_zone
+    if zone == "left" or zone == "right" then return zone == "right" end
+    return self:getEffectiveReadingDirection() ~= "rtl"
+end
+
 -- Callback methods for PanelViewer
 -- Spatial navigation methods for PanelViewer
 function PanelZoomIntegration:handleTapRight()
@@ -310,23 +418,13 @@ function PanelZoomIntegration:handleTapRight()
     self._is_switching = true
     UIManager:scheduleIn(0.3, function() self._is_switching = false end)
     
-    local tap_forward_zone = self.panelzoom_tap_forward_zone or "auto"
     local reading_dir = self:getEffectiveReadingDirection()
     local is_rtl = reading_dir == "rtl"
     
     logger.info(string.format("DynamicPanelZoom: handleTapRight index=%d, is_rtl=%s, reading_dir=%s", 
         self.current_panel_index, tostring(is_rtl), reading_dir))
     
-    local intent_forward = false
-    if tap_forward_zone == "right" then
-        intent_forward = true
-    elseif tap_forward_zone == "left" then
-        intent_forward = false
-    else
-        intent_forward = not is_rtl
-    end
-    
-    if intent_forward then
+    if self:_nextIsOnRight() then
         -- Forward Flow
         -- Check preload first for Next
         if self._preloaded_image and self._preloaded_panel_index == self.current_panel_index + 1 then
@@ -363,23 +461,13 @@ function PanelZoomIntegration:handleTapLeft()
     self._is_switching = true
     UIManager:scheduleIn(0.3, function() self._is_switching = false end)
     
-    local tap_forward_zone = self.panelzoom_tap_forward_zone or "auto"
     local reading_dir = self:getEffectiveReadingDirection()
     local is_rtl = reading_dir == "rtl"
     
     logger.info(string.format("DynamicPanelZoom: handleTapLeft index=%d, is_rtl=%s, reading_dir=%s", 
         self.current_panel_index, tostring(is_rtl), reading_dir))
     
-    local intent_forward = false
-    if tap_forward_zone == "left" then
-        intent_forward = true
-    elseif tap_forward_zone == "right" then
-        intent_forward = false
-    else
-        intent_forward = is_rtl
-    end
-    
-    if intent_forward then
+    if not self:_nextIsOnRight() then
         -- Forward Flow
         -- Check preload first for Next
         if self._preloaded_image and self._preloaded_panel_index == self.current_panel_index + 1 then
@@ -478,28 +566,32 @@ function PanelZoomIntegration:fullScreenRefresh()
     end)
 end
 
--- Page picker; the chosen page opens on its first panel
+-- Follows a page change made outside changePage while the panel viewer is open (KOReader's
+-- Go to dialog and its Skim widget): the new page opens on its first panel. Waits until the
+-- page has stopped changing for a moment, so skimming doesn't detect every page passed.
+function PanelZoomIntegration:_followExternalPageChange()
+    if self._follow_page_fn then UIManager:unschedule(self._follow_page_fn) end
+    self._follow_page_fn = function()
+        self._follow_page_fn = nil
+        if not self._current_imgviewer or self._spread_viewer or self._is_changing_page then return end
+        local page = self:getSafePageNumber()
+        if page == self.last_page_seen then return end
+        logger.info(string.format("DynamicPanelZoom: Following page change to %d", page))
+        self:cleanupPreloadedImage()
+        self._is_changing_page = true
+        self._page_change_start_first = true
+        self._full_page_peek = false
+        self:_onPageChangeComplete(page)
+    end
+    UIManager:scheduleIn(0.3, self._follow_page_fn)
+end
+
+-- KOReader's own Go to dialog (the one in the reader menu). It moves the page itself; the
+-- panel viewer follows it (_followExternalPageChange).
 function PanelZoomIntegration:showGoToPageDialog()
-    local document = self.ui.document
-    if not document then return end
-    local total = document:getPageCount()
-    local current = self:getSafePageNumber()
-    local SpinWidget = require("ui/widget/spinwidget")
-    UIManager:show(SpinWidget:new{
-        title_text = _("Go to page"),
-        value = current,
-        value_min = 1,
-        value_max = total,
-        value_step = 1,
-        value_hold_step = 10,
-        ok_text = _("Go"),
-        callback = function(spin)
-            local target = spin.value
-            if target and target ~= current and self._current_imgviewer then
-                self:changePage(target - current, true)
-            end
-        end,
-    })
+    if self.ui.gotopage then
+        self.ui.gotopage:onShowGotoDialog()
+    end
 end
 
 -- Shows the whole page; the next left/right tap returns to the same panel
@@ -614,6 +706,10 @@ function PanelZoomIntegration:closeViewer()
         self:leaveDoubleSpread(false)
     end
     self:_closePendingSpread()
+    if self._follow_page_fn then
+        UIManager:unschedule(self._follow_page_fn)
+        self._follow_page_fn = nil
+    end
     self._full_page_peek = false
     self._displayed_panel = nil
     if self._current_imgviewer then
@@ -621,7 +717,9 @@ function PanelZoomIntegration:closeViewer()
         if UIManager.currently_scrolling then
             UIManager.currently_scrolling = false
         end
-        UIManager:close(self._current_imgviewer)
+        -- Refresh the whole screen: without a refresh type the reader is repainted but the
+        -- e-ink keeps the panel, which only shows through where a later toast refreshes
+        UIManager:close(self._current_imgviewer, self.refresh_mode == "full" and "full" or "flashui")
         self._current_imgviewer = nil
         self:cleanupPreloadedImage()
         -- Restore OCR when panel viewer is closed
@@ -638,6 +736,7 @@ end
 function PanelZoomIntegration:preloadNextPanel()
     -- Clean up any existing preloaded image
     self:cleanupPreloadedImage()
+    if not self._current_imgviewer then return end -- closed before this ran
     
     local reading_dir = self:getEffectiveReadingDirection()
     local is_rtl = reading_dir == "rtl"
@@ -675,6 +774,7 @@ function PanelZoomIntegration:preloadNextPanel()
                     self._preloaded_panel = next_panel  -- Store panel data
                     self._preloaded_dim = dim          -- Store dimensions
                     self._preloaded_custom_position = custom_position  -- Store calculated position
+                    self._preloaded_view = self:_panelView(rect, image, custom_position)
                     logger.info("DynamicPanelZoom: Successfully preloaded next panel with document settings")
                 else
                     logger.warn("DynamicPanelZoom: Failed to preload next panel")
@@ -682,6 +782,56 @@ function PanelZoomIntegration:preloadNextPanel()
             end
         end
     end
+
+    self:_schedulePrepareNextPage()
+end
+
+-- Prepares the next page shortly after a panel is shown, so turning the page doesn't have to
+-- wait for panel detection. Every new panel restarts the wait.
+function PanelZoomIntegration:_schedulePrepareNextPage()
+    self:_cancelPrepareNextPage()
+    if not self._current_imgviewer then return end
+    self._prepare_page_fn = function()
+        self._prepare_page_fn = nil
+        if not self._current_imgviewer or self._spread_viewer or self._is_changing_page then return end
+        local ok, err = pcall(self._prepareNextPage, self)
+        if not ok then
+            logger.warn("DynamicPanelZoom: Could not prepare the next page: " .. tostring(err))
+        end
+    end
+    -- On the last panel the next tap turns the page, so get its first panel drawn soon
+    local on_last_panel = self.current_panel_index >= #self.current_panels
+    UIManager:scheduleIn(on_last_panel and 0.1 or 0.5, self._prepare_page_fn)
+end
+
+function PanelZoomIntegration:_cancelPrepareNextPage()
+    if self._prepare_page_fn then
+        UIManager:unschedule(self._prepare_page_fn)
+        self._prepare_page_fn = nil
+    end
+end
+
+-- Detects the next page's panels into the panel cache. On the last panel of the page (no next
+-- panel to preload) it also renders the next page's first panel into KOReader's tile cache,
+-- where displayCurrentPanel finds it. No buffer is kept: an evicted tile is rendered again.
+function PanelZoomIntegration:_prepareNextPage()
+    local document = self.ui.document
+    if not document then return end
+    local page = self:getSafePageNumber()
+    local next_page = document.getNextPage and document:getNextPage(page) or page + 1
+    if next_page <= page or next_page > document:getPageCount() then return end
+
+    local panels = self:_panelsForPage(next_page)
+
+    if self.current_panel_index < #self.current_panels then return end
+    -- A page turn goes back to portrait, so a render for a rotated screen would not be used
+    if Screen:getRotationMode() ~= Screen.DEVICE_ROTATED_UPRIGHT then return end
+    local dim = document:getNativePageDimensions(next_page)
+    if not (panels and panels[1] and dim) then return end
+    -- Same rect and scale as displayCurrentPanel. Not through drawPagePartWithSettings: it
+    -- applies contrast and invert to the cached tile in place, which would then happen twice.
+    local rect = self:panelToRect(panels[1], dim, self.standard_margin_percent or 0.0)
+    self:renderPageRegion(next_page, rect, self:_fitScale(rect))
 end
 
 -- Display preloaded panel instantly
@@ -692,6 +842,7 @@ function PanelZoomIntegration:displayPreloadedPanel()
     end
     
     logger.info("DynamicPanelZoom: Displaying preloaded panel instantly")
+    self:_cancelPrepareNextPage() -- it would delay drawing this panel; preloadNextPanel restarts it
     
     -- Update existing viewer with preloaded image using PanelViewer's method
     self._current_imgviewer:updateImage(self._preloaded_image)
@@ -718,6 +869,7 @@ function PanelZoomIntegration:displayPreloadedPanel()
     
     self:refreshPanelViewer(self._current_imgviewer)
     self._displayed_panel = nil -- the current panel (see displayCurrentPanel)
+    self._current_panel_view = self._preloaded_view
 
     -- Clear preloaded data after use
     self._preloaded_image = nil
@@ -725,6 +877,7 @@ function PanelZoomIntegration:displayPreloadedPanel()
     self._preloaded_panel = nil
     self._preloaded_dim = nil
     self._preloaded_custom_position = nil
+    self._preloaded_view = nil
     
     -- Start preloading the next panel
     UIManager:scheduleIn(0.1, function()
@@ -761,6 +914,15 @@ function PanelZoomIntegration:renderPageRegion(pageno, rect, scale)
     return tile and tile.bb
 end
 
+-- Space kept free between a panel and each screen edge
+local SCREEN_PADDING = 5
+
+-- Scale (screen px per page unit) that fits `rect` on the screen, inside SCREEN_PADDING
+function PanelZoomIntegration:_fitScale(rect)
+    return math.min((Screen:getWidth() - SCREEN_PADDING * 2) / rect.w,
+                    (Screen:getHeight() - SCREEN_PADDING * 2) / rect.h)
+end
+
 -- Custom drawPagePart that applies document settings
 function PanelZoomIntegration:drawPagePartWithSettings(pageno, rect, panel_center, panel, dim, scale_override)
     -- 1. Document & Screen Settings
@@ -773,9 +935,7 @@ function PanelZoomIntegration:drawPagePartWithSettings(pageno, rect, panel_cente
     local screen_h = Screen:getHeight()
 
     -- 2. DEFINE ABSOLUTE LIMIT SAFE ZONE
-    local padding = 5
-    local safe_w = screen_w - (padding * 2)
-    local safe_h = screen_h - (padding * 2)
+    local padding = SCREEN_PADDING
 
     -- 3. CALCULATE SCALE (Must fit inside Safe Zone)
     local final_scale = 1.0
@@ -783,9 +943,7 @@ function PanelZoomIntegration:drawPagePartWithSettings(pageno, rect, panel_cente
         final_scale = scale_override
         logger.info(string.format("DynamicPanelZoom: Using override scale %.4f", final_scale))
     else
-        local scale_w = safe_w / rect.w
-        local scale_h = safe_h / rect.h
-        final_scale = math.min(scale_w, scale_h)
+        final_scale = self:_fitScale(rect)
     end
 
     -- Calculate final display dimensions
@@ -869,14 +1027,28 @@ function PanelZoomIntegration:applyDocumentSettings(image)
     return true
 end
 
--- Clean up preloaded image to prevent memory leaks
+-- Clean up preloaded image to prevent memory leaks, and drop any pending next-page work
 function PanelZoomIntegration:cleanupPreloadedImage()
+    self:_cancelPrepareNextPage()
     if self._preloaded_image then
         logger.info("DynamicPanelZoom: Cleaning up preloaded image")
         self._preloaded_image = nil
         self._preloaded_panel_index = nil
         self._preloaded_custom_position = nil
+        self._preloaded_view = nil
     end
+end
+
+-- What a shown panel image covers: its page rect, screen top-left and scale (screen px per page unit)
+function PanelZoomIntegration:_panelView(rect, image, pos)
+    if not (rect and image and pos) or rect.w <= 0 or rect.h <= 0 then return nil end
+    return { rect = { x = rect.x, y = rect.y, w = rect.w, h = rect.h },
+             sx = pos.x, sy = pos.y, scale = image:getWidth() / rect.w }
+end
+
+local function nowMs()
+    local sec, usec = ffiUtil.gettime()
+    return sec * 1000 + usec / 1000
 end
 
 -- `start_at_first`: open the new page on its first panel even when moving backward (Go to page)
@@ -890,6 +1062,7 @@ function PanelZoomIntegration:changePage(diff, start_at_first)
     self:cleanupPreloadedImage()
 
     -- Save current state for the event-driven flow
+    self._page_change_started_ms = nowMs()
     self._is_changing_page = true
     self._page_change_diff = diff
     self._page_change_start_first = start_at_first and true or false
@@ -964,13 +1137,17 @@ function PanelZoomIntegration:_onPageChangeComplete(new_page_no)
         logger.info(string.format("DynamicPanelZoom: Page change complete - page %d (diff: %d)", new_page, diff))
         self.last_page_seen = new_page
 
-        self:importToggleZoomPanels()
+        local panels_ready = self:importToggleZoomPanels()
 
         if #self.current_panels > 0 then
             -- Moving Forward (diff > 0): Start at first panel of new page.
             -- Moving Backward (diff < 0): Start at last panel of previous page.
             self.current_panel_index = (diff > 0 or self._page_change_start_first) and 1 or #self.current_panels
             self:displayCurrentPanel()
+            if self._page_change_started_ms then
+                logger.info(string.format("DynamicPanelZoom: page turn took %.0f ms (panels ready: %s)",
+                    nowMs() - self._page_change_started_ms, panels_ready and "yes" or "no"))
+            end
         else
             UIManager:show(InfoMessage:new{ text = _("DynamicPanelZoom: No panels available after page change, closing viewer"), timeout = 1 })
             self:closeViewer()
@@ -978,6 +1155,7 @@ function PanelZoomIntegration:_onPageChangeComplete(new_page_no)
 
         self._is_changing_page = false
         self._page_change_diff = nil
+        self._page_change_started_ms = nil
         self._page_change_start_first = false
 
         -- Leaving Continuous Reading Mode on another page: the new panel is ready, uncover it
@@ -1066,11 +1244,22 @@ function PanelZoomIntegration:onIntegratedPanelZoom(arg, ges)
     return false
 end
 
+-- Loads the current page's panels into current_panels. Returns true if they were already cached.
 function PanelZoomIntegration:importToggleZoomPanels()
+    local page_idx = self:getSafePageNumber()
+    local panels, was_cached = self:_panelsForPage(page_idx)
+    if not panels then return end
+    self.current_panels = panels
+    self:maybeShowPanelDebugOverlay(page_idx)
+    return was_cached
+end
+
+-- Panels of any page, on screen or not: from the cache, or detected and then cached.
+-- Returns the panel list and whether it came from the cache.
+function PanelZoomIntegration:_panelsForPage(page_idx)
     local doc_path = self.ui.document.file
     if not doc_path then return end
-    
-    local page_idx = self:getSafePageNumber()
+
     local reading_dir = self:getEffectiveReadingDirection()
     -- The cache key includes the reading direction and every setting that changes detection,
     -- so a cached layout is never reused for different settings.
@@ -1082,45 +1271,42 @@ function PanelZoomIntegration:importToggleZoomPanels()
     -- Check if we already have panels for this page cached in memory for these settings
     if self._panel_cache[doc_path][cache_key][page_idx] then
         logger.info(string.format("DynamicPanelZoom: Using cached %s panels for page %d", reading_dir, page_idx))
-        self.current_panels = self._panel_cache[doc_path][cache_key][page_idx]
-        self:maybeShowPanelDebugOverlay(page_idx)
-        return
+        return self._panel_cache[doc_path][cache_key][page_idx], true
     end
     
     logger.info(string.format("DynamicPanelZoom: Analyzing page %d for %s panels dynamically", page_idx, reading_dir))
     self._last_detection_info = nil
-    if self.experimental_gutter_detection_enabled then
-        self.current_panels = self:analyzePageForPanelsGutter(page_idx)
-    elseif self.experimental_panel_sorting_enabled then
-        self.current_panels = self:analyzePageForPanelsExperimental(page_idx)
+    local panels
+    if self.panel_detector == "gutter" then
+        panels = self:analyzePageForPanelsGutter(page_idx)
     else
-        self.current_panels = self:analyzePageForPanels(page_idx)
+        panels = self:analyzePageForPanels(page_idx)
     end
 
-    if #self.current_panels > 0 then
-        logger.info(string.format("DynamicPanelZoom: SUCCESS! Detected %d panels for page %d (%s)", #self.current_panels, page_idx, reading_dir))
+    if #panels > 0 then
+        logger.info(string.format("DynamicPanelZoom: SUCCESS! Detected %d panels for page %d (%s)", #panels, page_idx, reading_dir))
     else
         -- No panels detected: treat the whole page as a single panel so the viewer stays open
         logger.warn(string.format("DynamicPanelZoom: No panels detected on page %d, using full page as panel", page_idx))
-        self.current_panels = { { x = 0, y = 0, w = 1, h = 1 } }
+        panels = { { x = 0, y = 0, w = 1, h = 1 } }
     end
 
     -- Cache it for this document and page and direction
-    self._panel_cache[doc_path][cache_key][page_idx] = self.current_panels
+    self._panel_cache[doc_path][cache_key][page_idx] = panels
     -- Keep the detection info with its panel list, so cached pages can show it too.
     -- Weak keys: entries vanish when the panel cache drops the list.
     self._detection_info_by_panels = self._detection_info_by_panels or setmetatable({}, { __mode = "k" })
     if self._last_detection_info then
-        self._detection_info_by_panels[self.current_panels] = self._last_detection_info
+        self._detection_info_by_panels[panels] = self._last_detection_info
     end
 
-    self:maybeShowPanelDebugOverlay(page_idx)
+    return panels, false
 end
 
 -- Shows the debug overlay for the current page's panels, whether they were just
 -- detected or came from the cache.
 function PanelZoomIntegration:maybeShowPanelDebugOverlay(pageno)
-    if not (self.experimental_gutter_detection_enabled and self.gutter_debug_overlay_enabled) then return end
+    if not (self.panel_detector == "gutter" and self.gutter_debug_overlay_enabled) then return end
     local info = self._detection_info_by_panels and self._detection_info_by_panels[self.current_panels]
     if info then
         info.cached = info.shown_once or nil
@@ -1133,11 +1319,10 @@ end
 function PanelZoomIntegration:_detectionCacheKey()
     return table.concat({
         self:getEffectiveReadingDirection(),
-        self.experimental_gutter_detection_enabled and "gutter" or "classic",
+        self.panel_detector == "gutter" and "gutter" or "classic",
         tostring(self.gutter_sensitivity),
         tostring(self.gutter_resolution),
         tostring(self.gutter_fallback_enabled),
-        tostring(self.experimental_panel_sorting_enabled),
         tostring(self.yonkoma_mode_enabled),
         tostring(self.display_full_page_before),
         tostring(self.display_full_page_after),
@@ -1468,7 +1653,7 @@ function PanelZoomIntegration:analyzePageForPanels(pageno)
     return panels
 end
 
--- Experimental: detect panels from the gutters (see gutter_panel_detector.lua).
+-- Detect panels from the gutters (see gutter_panel_detector.lua).
 -- Falls back to the classic detector if it fails, finds nothing, or (when enabled)
 -- finds only one panel while the classic detector finds more.
 function PanelZoomIntegration:analyzePageForPanelsGutter(pageno)
@@ -1518,175 +1703,6 @@ function PanelZoomIntegration:analyzePageForPanelsGutter(pageno)
 
     self._last_detection_info = info
     return panels
-end
-
-function PanelZoomIntegration:analyzePageForPanelsExperimental(pageno)
-    local ffi = require("ffi")
-    local leptonica = ffi.loadlib("leptonica", "6")
-    
-    if not self.ui.document or not self.ui.document._document then return {} end
-    
-    local KOPTContext = require("ffi/koptcontext")
-    local page_size = self.ui.document:getNativePageDimensions(pageno)
-    
-    if not page_size then return {} end
-    
-    local target_w = page_size.w
-    local target_h = page_size.h
-    
-    local bbox = {
-        x0 = 0, y0 = 0,
-        x1 = target_w,
-        y1 = target_h,
-    }
-    
-    local Document = require("document/document")
-    local koptinterface
-    if self.ui.document.koptinterface then
-        koptinterface = self.ui.document.koptinterface
-    end
-    
-    local kc
-    if koptinterface and koptinterface.createContext then
-        kc = koptinterface:createContext(self.ui.document, pageno, bbox)
-    else
-        kc = KOPTContext.new()
-        kc:setZoom(1.0)
-        kc:setBBox(bbox.x0, bbox.y0, bbox.x1, bbox.y1)
-    end
-    
-    local page = self.ui.document._document:openPage(pageno)
-    if not page then 
-        if kc.free then kc:free() end
-        return {} 
-    end
-    
-    page:getPagePix(kc, self.ui.document.render_mode)
-    
-    local initial_boxes = {}
-    
-    if kc.src.data then
-        local KOPTContextClass = require("ffi/koptcontext")
-        local k2pdfopt = KOPTContextClass.k2pdfopt
-        
-        local function _gc_ptr(p, destructor)
-            return p and ffi.gc(p, destructor)
-        end
-        local function pixDestroy(pix)
-            leptonica.pixDestroy(ffi.new('PIX *[1]', pix))
-            ffi.gc(pix, nil)
-        end
-        local function boxDestroy(box)
-            leptonica.boxDestroy(ffi.new('BOX *[1]', box))
-            ffi.gc(box, nil)
-        end
-        local function boxaDestroy(boxa)
-            leptonica.boxaDestroy(ffi.new('BOXA *[1]', boxa))
-            ffi.gc(boxa, nil)
-        end
-
-        local pixs = _gc_ptr(k2pdfopt.bitmap2pix(kc.src, 0, 0, kc.src.width, kc.src.height), pixDestroy)
-        
-        local pixg
-        if leptonica.pixGetDepth(pixs) == 32 then
-            pixg = leptonica.pixConvertRGBToGrayFast(pixs)
-        else
-            pixg = leptonica.pixClone(pixs)
-        end
-        pixg = _gc_ptr(pixg, pixDestroy)
-        
-        local pix_inverted = _gc_ptr(leptonica.pixInvert(nil, pixg), pixDestroy)
-        local pix_thresholded = _gc_ptr(leptonica.pixThresholdToBinary(pix_inverted, 50), pixDestroy)
-        leptonica.pixInvert(pix_thresholded, pix_thresholded)
-        
-        local bb = _gc_ptr(leptonica.pixConnCompBB(pix_thresholded, 8), boxaDestroy)
-        
-        local img_w = leptonica.pixGetWidth(pixs)
-        local img_h = leptonica.pixGetHeight(pixs)
-        
-        local function boxGetGeometry(box)
-            local geo = ffi.new('l_int32[4]')
-            leptonica.boxGetGeometry(box, geo, geo + 1, geo + 2, geo + 3)
-            return tonumber(geo[0]), tonumber(geo[1]), tonumber(geo[2]), tonumber(geo[3])
-        end
-
-        local count = leptonica.boxaGetCount(bb)
-        for index = 0, count - 1 do
-            local box = _gc_ptr(leptonica.boxaGetBox(bb, index, leptonica.L_CLONE), boxDestroy)
-            
-            -- We don't filter during extraction, we just get all boxes
-            local box_x, box_y, box_w, box_h = boxGetGeometry(box)
-            table.insert(initial_boxes, {
-                x = box_x / target_w,
-                y = box_y / target_h,
-                w = box_w / target_w,
-                h = box_h / target_h,
-            })
-        end
-    end
-    
-    page:close()
-    if kc.free then kc:free() end
-
-    logger.info(string.format("DynamicPanelZoom (Experimental): Extracted %d raw components from Leptonica", #initial_boxes))
-
-    -- 3.1 Minimum area filter
-    local filtered_boxes = {}
-    local min_area_threshold = 0.02 -- 2% of page area
-    for _, box in ipairs(initial_boxes) do
-        local area = box.w * box.h
-        -- Also check minimum w/h proportions to avoid extremely thin lines being accepted
-        if area >= min_area_threshold and box.w > 0.05 and box.h > 0.05 then
-            table.insert(filtered_boxes, box)
-        end
-    end
-
-    -- 3.2 Nesting check (discard boxes completely contained in others)
-    local final_boxes = {}
-    for i, box1 in ipairs(filtered_boxes) do
-        local is_nested = false
-        for j, box2 in ipairs(filtered_boxes) do
-            if i ~= j then
-                -- Add a small margin of error (0.01) for the nesting check
-                if box1.x >= box2.x - 0.01 and box1.y >= box2.y - 0.01 and 
-                   (box1.x + box1.w) <= (box2.x + box2.w) + 0.01 and 
-                   (box1.y + box1.h) <= (box2.y + box2.h) + 0.01 then
-                    is_nested = true
-                    break
-                end
-            end
-        end
-        if not is_nested then
-            table.insert(final_boxes, box1)
-        end
-    end
-
-    logger.info(string.format("DynamicPanelZoom (Experimental): %d components remaining after filtering", #final_boxes))
-
-    -- 4. Order panels with a recursive XY-cut (rows, then columns, then rows within columns...)
-    local effective_dir = self:getEffectiveReadingDirection()
-    local final_panels = self:sortPanelsByReadingOrder(final_boxes)
-
-    -- 5.1 Debug log the final ordered panel sequence
-    logger.info(string.format("DynamicPanelZoom (Experimental): Final sequence (%d panels) for %s reading direction:", #final_panels, effective_dir))
-    for i, p in ipairs(final_panels) do
-        logger.info(string.format("  Panel %d: x=%.3f, y=%.3f, w=%.3f, h=%.3f", i, p.x, p.y, p.w, p.h))
-    end
-
-    local has_panels = #final_panels > 0
-    local has_full_page = self.display_full_page_before or self.display_full_page_after
-
-    if has_panels and has_full_page and #final_panels > 1 then
-        if self.display_full_page_before then
-            table.insert(final_panels, 1, {x = 0, y = 0, w = 1, h = 1})
-        end
-
-        if self.display_full_page_after then
-            table.insert(final_panels, {x = 0, y = 0, w = 1, h = 1})
-        end
-    end
-
-    return final_panels
 end
 
 function PanelZoomIntegration:calculatePanelCenter(panel, dim)
@@ -1921,6 +1937,7 @@ end
 -- `panel_override`: show this panel instead of the current one (e.g. the full page)
 function PanelZoomIntegration:displayCurrentPanel(panel_override)
     logger.info("DynamicPanelZoom: displayCurrentPanel called")
+    self:_cancelPrepareNextPage()
     local panel = panel_override or self.current_panels[self.current_panel_index]
     -- Zoom gestures read this, so they zoom into what is actually on screen
     self._displayed_panel = panel_override
@@ -1950,16 +1967,11 @@ function PanelZoomIntegration:displayCurrentPanel(panel_override)
     
     -- Create new image for the panel with document settings
     local image, rotate, custom_position = self:drawPagePartWithSettings(page, rect, center, panel, dim)
-    self._current_panel_screen_rect = {
-        x = custom_position.x,
-        y = custom_position.y,
-        w = image:getWidth(),
-        h = image:getHeight(),
-    }
-    if not image then 
+    if not image then
         logger.warn("DynamicPanelZoom: Could not draw page part")
-        return false 
+        return false
     end
+    self._current_panel_view = self:_panelView(rect, image, custom_position)
     
     logger.info("DynamicPanelZoom: Successfully created panel image with document settings")
 
@@ -2004,10 +2016,12 @@ function PanelZoomIntegration:displayCurrentPanel(panel_override)
         panel_aspect_ratio = panel_aspect_ratio,  -- Pass panel aspect ratio for border logic
         onTapRight = function() self:handleTapRight() end,
         onTapLeft = function() self:handleTapLeft() end,
-        onClose = function() 
+        onClose = function()
             self:closeViewer()
             -- Restore OCR when panel viewer is closed
             self:restoreOCR()
+            -- After the page is back on screen, so the toast is drawn on top of it
+            UIManager:nextTick(function() self:showPanelViewTooltip(false) end)
         end,
         onHold = function()
             self:switchToZoomMode()
@@ -2033,7 +2047,13 @@ function PanelZoomIntegration:displayCurrentPanel(panel_override)
     
     self:refreshPanelViewer(panel_viewer)
     logger.info("DynamicPanelZoom: New PanelViewer shown with flash-free refresh")
-    
+    if not self.guide_shown and self:showGuide() then
+        self.guide_shown = true
+        self:savePluginSettings()
+    else
+        self:showPanelViewTooltip(true)
+    end
+
     -- Start preloading the next panel after a short delay
     UIManager:scheduleIn(0.2, function()
         self:preloadNextPanel()
@@ -2085,7 +2105,7 @@ function PanelZoomIntegration:toggleRotation()
     local current = Screen:getRotationMode()
 
     local direction
-    if self.two_finger_rotation_clockwise then
+    if self.two_finger_rotation_direction ~= "ccw" then
         direction = Screen.DEVICE_ROTATED_CLOCKWISE
     else
         direction = Screen.DEVICE_ROTATED_COUNTER_CLOCKWISE
@@ -2129,8 +2149,8 @@ function PanelZoomIntegration:switchToZoomModeAtBox(ges)
         return false
     end
 
-    local screen_rect = self._current_panel_screen_rect
-    if not screen_rect or screen_rect.w == 0 or screen_rect.h == 0 then
+    local view = self._current_panel_view
+    if not view or not view.scale or view.scale <= 0 then
         return self:switchToZoomMode()
     end
 
@@ -2158,18 +2178,12 @@ function PanelZoomIntegration:switchToZoomModeAtBox(ges)
     if box_x1 > screen_w * (1 - EDGE_THRESHOLD) then box_x1 = screen_w end
     if box_y1 > screen_h * (1 - EDGE_THRESHOLD) then box_y1 = screen_h end
 
-    -- Convert to panel-relative coordinates
-    local rel_x0 = math.max(0, math.min(1, (box_x0 - screen_rect.x) / screen_rect.w))
-    local rel_y0 = math.max(0, math.min(1, (box_y0 - screen_rect.y) / screen_rect.h))
-    local rel_x1 = math.max(0, math.min(1, (box_x1 - screen_rect.x) / screen_rect.w))
-    local rel_y1 = math.max(0, math.min(1, (box_y1 - screen_rect.y) / screen_rect.h))
-
-    local box = {
-        x = panel.x * dim.w + rel_x0 * panel.w * dim.w,
-        y = panel.y * dim.h + rel_y0 * panel.h * dim.h,
-        w = (rel_x1 - rel_x0) * panel.w * dim.w,
-        h = (rel_y1 - rel_y0) * panel.h * dim.h,
-    }
+    -- Screen -> page coordinates through what is actually shown (the render rect, which
+    -- Smart Fill and padding can make larger than the panel), clamped to the page
+    local function toPageX(sx) return math.max(0, math.min(dim.w, view.rect.x + (sx - view.sx) / view.scale)) end
+    local function toPageY(sy) return math.max(0, math.min(dim.h, view.rect.y + (sy - view.sy) / view.scale)) end
+    local px0, py0 = toPageX(box_x0), toPageY(box_y0)
+    local box = { x = px0, y = py0, w = toPageX(box_x1) - px0, h = toPageY(box_y1) - py0 }
 
     if box.w < 10 or box.h < 10 then
         return false
@@ -2182,7 +2196,7 @@ function PanelZoomIntegration:switchToZoomModeAtBox(ges)
     -- Target scale (page units -> screen pixels) so the selected box fills the screen.
     -- Capped relative to the current panel display scale to ignore accidental tiny spreads.
     local MAX_ZOOM_OVER_PANEL = 8.0
-    local panel_display_scale = screen_rect.w / (panel.w * dim.w)
+    local panel_display_scale = view.scale
     local target_scale = math.min(screen_w / box.w, screen_h / box.h)
     target_scale = math.min(target_scale, panel_display_scale * MAX_ZOOM_OVER_PANEL)
 
@@ -2320,408 +2334,189 @@ function PanelZoomIntegration:switchToZoomModeAtBox(ges)
     return true
 end
 
-function PanelZoomIntegration:setStandardMarginPercent(percent)
-    self.standard_margin_percent = percent
-    self:savePluginSettings()
+-- Marks options that show help on long-press (helpHint explains it)
+local HELP_MARK = " ⓘ"
+
+-- Radio sub-menu for a setting with fixed choices ({ text, value, help_text, separator })
+function PanelZoomIntegration:radioMenu(setting, choices, on_change)
+    local items = {}
+    for _i, choice in ipairs(choices) do
+        table.insert(items, {
+            text = choice.help_text and choice.text .. HELP_MARK or choice.text,
+            help_text = choice.help_text,
+            separator = choice.separator,
+            radio = true,
+            checked_func = function() return self[setting] == choice.value end,
+            callback = function()
+                self[setting] = choice.value
+                logger.info(string.format("DynamicPanelZoom: %s set to %s", setting, tostring(choice.value)))
+                if on_change then on_change() end
+                self:savePluginSettings()
+            end,
+        })
+    end
+    return items
 end
 
-function PanelZoomIntegration:setZoomMarginPercent(percent)
-    self.zoom_margin_percent = percent
-    self:savePluginSettings()
+-- "Title: <current choice>" entry opening a radioMenu; `extra` fields are copied onto the entry
+function PanelZoomIntegration:radioEntry(title, setting, choices, on_change, extra)
+    local entry = {
+        text_func = function()
+            for _i, choice in ipairs(choices) do
+                if self[setting] == choice.value then
+                    return title .. ": " .. (choice.short or choice.text)
+                end
+            end
+            return title
+        end,
+        sub_item_table = self:radioMenu(setting, choices, on_change),
+    }
+    for k, v in pairs(extra or {}) do entry[k] = v end
+    return entry
 end
 
-function PanelZoomIntegration:setZoomInitialScale(scale)
-    self.zoom_initial_scale = scale
-    self:savePluginSettings()
+-- Checkbox entry for a boolean setting; `extra` fields are copied onto the entry
+function PanelZoomIntegration:toggleEntry(text, setting, on_change, extra)
+    local entry = {
+        text = text,
+        checked_func = function() return self[setting] end,
+        callback = function()
+            self[setting] = not self[setting]
+            logger.info(string.format("DynamicPanelZoom: %s set to %s", setting, tostring(self[setting])))
+            if on_change then on_change() end
+            self:savePluginSettings()
+        end,
+    }
+    for k, v in pairs(extra or {}) do entry[k] = v end
+    if entry.help_text then entry.text = text .. HELP_MARK end
+    return entry
 end
 
--- Integrate reading direction options into existing panel zoom menu
-function PanelZoomIntegration:setupPanelZoomMenuIntegration()
-    -- Store original genPanelZoomMenu function
-    if not self._original_genPanelZoomMenu and self.ui.highlight and self.ui.highlight.genPanelZoomMenu then
-        self._original_genPanelZoomMenu = self.ui.highlight.genPanelZoomMenu
-        
-        -- Override genPanelZoomMenu to include our reading direction options
-        self.ui.highlight.genPanelZoomMenu = function()
-            local menu_items = self._original_genPanelZoomMenu(self.ui.highlight)
-            
-            -- Add reading direction submenu at the beginning
-            table.insert(menu_items, 1, {
-                text = _("Reading direction"),
-                sub_item_table = {
-                    {
-                        text = _("Left-to-Right (LTR)"),
-                        checked_func = function()
-                            return self.reading_direction_override == "ltr" or self.reading_direction_override == nil
-                        end,
-                        callback = function()
-                            self.reading_direction_override = "ltr"
-                            logger.info("DynamicPanelZoom: Reading direction override set to LTR")
-                            self:invalidatePanelCache()
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Right-to-Left (RTL)"),
-                        checked_func = function()
-                            return self.reading_direction_override == "rtl"
-                        end,
-                        callback = function()
-                            self.reading_direction_override = "rtl"
-                            logger.info("DynamicPanelZoom: Reading direction override set to RTL")
-                            self:invalidatePanelCache()
-                            self:savePluginSettings()
-                        end,
-                    },
-                },
-                separator = true,
-            })
+-- Greyed last row of a submenu whose options have help_text, so users know long-press shows it
+function PanelZoomIntegration:helpHint()
+    return { text = "ⓘ " .. _("Long-press for details"), enabled_func = function() return false end }
+end
 
-            -- Add Tap Zone settings
-            table.insert(menu_items, 2, {
-                text = _("Next panel tap zone"),
-                sub_item_table = {
-                    {
-                        text = _("Auto (based on reading direction)"),
-                        checked_func = function() return self.panelzoom_tap_forward_zone == "auto" end,
-                        callback = function()
-                            self.panelzoom_tap_forward_zone = "auto"
-                            logger.info("DynamicPanelZoom: Tap forward zone set to auto")
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Left side"),
-                        checked_func = function() return self.panelzoom_tap_forward_zone == "left" end,
-                        callback = function()
-                            self.panelzoom_tap_forward_zone = "left"
-                            logger.info("DynamicPanelZoom: Tap forward zone set to left")
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Right side"),
-                        checked_func = function() return self.panelzoom_tap_forward_zone == "right" end,
-                        callback = function()
-                            self.panelzoom_tap_forward_zone = "right"
-                            logger.info("DynamicPanelZoom: Tap forward zone set to right")
-                            self:savePluginSettings()
-                        end,
-                    },
-                },
-                separator = true,
-            })
+-- Ends a radioEntry's submenu with a separator and helpHint(); returns the entry
+function PanelZoomIntegration:withHelpHint(entry)
+    local items = entry.sub_item_table
+    items[#items].separator = true
+    table.insert(items, self:helpHint())
+    return entry
+end
 
-            -- Add Standard Panel options
-            table.insert(menu_items, 3, {
-                text = _("Standard panel settings"),
-                sub_item_table = {
-                    {
-                        text = _("Show adjacent page content"),
-                        checked_func = function() return self.show_adjacent_panels end,
-                        callback = function()
-                            self.show_adjacent_panels = not self.show_adjacent_panels
-                            self:refreshCurrentPanelIfActive()
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Padding around panel"),
-                        sub_item_table = {
-                            {
-                                text = _("0% (None)"),
-                                checked_func = function() return self.standard_margin_percent == 0.0 end,
-                                callback = function() self:setStandardMarginPercent(0.0) end,
-                            },
-                            {
-                                text = _("2% (Tight)"),
-                                checked_func = function() return self.standard_margin_percent == 0.02 end,
-                                callback = function() self:setStandardMarginPercent(0.02) end,
-                            },
-                            {
-                                text = _("5% (Normal)"),
-                                checked_func = function() return self.standard_margin_percent == 0.05 end,
-                                callback = function() self:setStandardMarginPercent(0.05) end,
-                            },
-                            {
-                                text = _("10% (Wide)"),
-                                checked_func = function() return self.standard_margin_percent == 0.10 end,
-                                callback = function() self:setStandardMarginPercent(0.10) end,
-                            },
-                        }
-                    },
-                    {
-                        text = _("Display full page before first panel"),
-                        checked_func = function() return self.display_full_page_before end,
-                        callback = function()
-                            self.display_full_page_before = not self.display_full_page_before
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Display full page after last panel"),
-                        checked_func = function() return self.display_full_page_after end,
-                        callback = function()
-                            self.display_full_page_after = not self.display_full_page_after
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Rotate panel with two finger gesture options"),
-                        sub_item_table = {
-                            {
-                                text = _("Rotate panel with two finger gesture"),
-                                checked_func = function() return self.two_finger_rotation_enabled end,
-                                callback = function()
-                                    self.two_finger_rotation_enabled = not self.two_finger_rotation_enabled
-                                    self:savePluginSettings()
-                                end,
-                            },
-                            {
-                                text = _("Two Finger gesture rotates clockwise"),
-                                checked_func = function() return self.two_finger_rotation_clockwise end,
-                                callback = function()
-                                    self.two_finger_rotation_clockwise = not self.two_finger_rotation_clockwise
-                                    self.two_finger_rotation_counterclockwise = not self.two_finger_rotation_clockwise
-                                    self:savePluginSettings()
-                                end,
-                            },
-                            {
-                                text = _("Two Finger gesture rotates counter-clockwise"),
-                                checked_func = function() return self.two_finger_rotation_counterclockwise end,
-                                callback = function()
-                                    self.two_finger_rotation_counterclockwise = not self.two_finger_rotation_counterclockwise
-                                    self.two_finger_rotation_clockwise = not self.two_finger_rotation_counterclockwise
-                                    self:savePluginSettings()
-                                end,
-                            }
-                        }
-                    }
-                },
-                separator = true,
-            })
-            
-            -- Add Free Zoom options
-            table.insert(menu_items, 4, {
-                text = _("Zoom settings"),
-                sub_item_table = {
-                    {
-                        text = _("Spread-to-Zoom"),
-                        checked_func = function() return self.zoom_spread_gesture_enabled end,
-                        callback = function()
-                            self.zoom_spread_gesture_enabled = not self.zoom_spread_gesture_enabled
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Hold-to-Zoom padding"),
-                        sub_item_table = {
-                            {
-                                text = _("2% (Tight)"),
-                                checked_func = function() return self.zoom_margin_percent == 0.02 end,
-                                callback = function() self:setZoomMarginPercent(0.02) end,
-                            },
-                            {
-                                text = _("5% (Normal)"),
-                                checked_func = function() return self.zoom_margin_percent == 0.05 end,
-                                callback = function() self:setZoomMarginPercent(0.05) end,
-                            },
-                            {
-                                text = _("10% (Wide)"),
-                                checked_func = function() return self.zoom_margin_percent == 0.10 end,
-                                callback = function() self:setZoomMarginPercent(0.10) end,
-                            },
-                            {
-                                text = _("20% (Context)"),
-                                checked_func = function() return self.zoom_margin_percent == 0.20 end,
-                                callback = function() self:setZoomMarginPercent(0.20) end,
-                            },
-                        }
-                    },
-                    {
-                        text = _("Initial zoom level"),
-                        sub_item_table = {
-                            {
-                                text = _("Fit to screen (1.0x)"),
-                                checked_func = function() return self.zoom_initial_scale == 1.0 end,
-                                callback = function() self:setZoomInitialScale(1.0) end,
-                            },
-                            {
-                                text = _("Slight Zoom (1.2x)"),
-                                checked_func = function() return self.zoom_initial_scale == 1.2 end,
-                                callback = function() self:setZoomInitialScale(1.2) end,
-                            },
-                            {
-                                text = _("Medium Zoom (1.5x)"),
-                                checked_func = function() return self.zoom_initial_scale == 1.5 end,
-                                callback = function() self:setZoomInitialScale(1.5) end,
-                            },
-                            {
-                                text = _("Heavy Zoom (2.0x)"),
-                                checked_func = function() return self.zoom_initial_scale == 2.0 end,
-                                callback = function() self:setZoomInitialScale(2.0) end,
-                            },
-                        }
-                    },
-                },
-                separator = true,
-            })
-
-            -- Add Panel Refresh options
-            table.insert(menu_items, 5, {
-                text = _("Panel Refresh settings"),
-                sub_item_table = {
-                    {
-                        text = _("UI (Default)"),
-                        checked_func = function() return self.refresh_type_ui end,
-                        callback = function() 
-                            self.refresh_type_ui = true
-                            self.refresh_type_flash_ui = false
-                            self.refresh_type_full = false
-                            self:setRefreshMode("ui")
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Flash UI - Less Ghosting"),
-                        checked_func = function() return self.refresh_type_flash_ui end,
-                        callback = function() 
-                            self.refresh_type_ui = false
-                            self.refresh_type_flash_ui = true
-                            self.refresh_type_full = false
-                            self:setRefreshMode("flashui")
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Full Refresh - Slowest"),
-                        checked_func = function() return self.refresh_type_full end,
-                        callback = function() 
-                            self.refresh_type_ui = false
-                            self.refresh_type_flash_ui = false
-                            self.refresh_type_full = true
-                            self:setRefreshMode("full")
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Information about these options."),
-                        keep_menu_open = true,
-                        callback = function()
-                            UIManager:show(InfoMessage:new{
-                                text = _([[
-UI (Default): Fastest, no screen flash. May leave faint ghosting from the previous panel on some devices.
-
-Flash UI - Less Ghosting: Adds a quick full-screen flash before drawing the new panel, clearing most ghosting with only a small speed cost.
-
-Full Refresh - Slowest: The strongest screen clear. Eliminates ghosting completely but is the slowest option.]]),
-                            })
-                        end,
-                    },
-                },
-                separator = true,
-            })
-            
-            -- Add other settings
-            table.insert(menu_items, 6, {
-                text = _("Other Settings"),
-                sub_item_table = {
-                    {
-                        text = _("Show progress on top right tap"),
-                        checked_func = function() return self.progress_tap_enabled end,
-                        callback = function()
-                            self.progress_tap_enabled = not self.progress_tap_enabled
-                            logger.info("DynamicPanelZoom: Progress Tap Enabled to " .. tostring(self.progress_tap_enabled))
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Show quick menu on bottom right tap"),
-                        checked_func = function() return self.quick_menu_tap_enabled end,
-                        callback = function()
-                            self.quick_menu_tap_enabled = not self.quick_menu_tap_enabled
-                            logger.info("DynamicPanelZoom: Quick menu tap enabled: " .. tostring(self.quick_menu_tap_enabled))
-                            self:savePluginSettings()
-                        end,
-                    },
-                },
-                separator = true,
-            })
-
-            -- Add Experimental features
-            table.insert(menu_items, 7, {
-                text = _("Experimental features"),
-                sub_item_table = {
-                    {
-                        text = _("Experimental Panel Sorting (Z-pattern)"),
-                        checked_func = function() return self.experimental_panel_sorting_enabled end,
-                        callback = function()
-                            self.experimental_panel_sorting_enabled = not self.experimental_panel_sorting_enabled
-                            logger.info("DynamicPanelZoom: Experimental Panel Sorting set to " .. tostring(self.experimental_panel_sorting_enabled))
-                            self:invalidatePanelCache()
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Yonkoma (4koma) layout"),
-                        checked_func = function() return self.yonkoma_mode_enabled end,
-                        callback = function()
-                            self.yonkoma_mode_enabled = not self.yonkoma_mode_enabled
-                            logger.info("DynamicPanelZoom: Yonkoma mode set to " .. tostring(self.yonkoma_mode_enabled))
-                            self:invalidatePanelCache()
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Gutter-based panel detection"),
-                        checked_func = function() return self.experimental_gutter_detection_enabled end,
-                        callback = function()
-                            self.experimental_gutter_detection_enabled = not self.experimental_gutter_detection_enabled
-                            logger.info("DynamicPanelZoom: Gutter detection set to " .. tostring(self.experimental_gutter_detection_enabled))
-                            self:invalidatePanelCache()
-                            self:savePluginSettings()
-                        end,
-                    },
-                    {
-                        text = _("Gutter detection options"),
-                        enabled_func = function() return self.experimental_gutter_detection_enabled end,
-                        sub_item_table_func = function()
-                            return GutterIntegration.menu(self)
-                        end,
-                    },
-                },
-                separator = true,
-            })
-
-            -- Add Reset defaults option
-            table.insert(menu_items, 8, {
-                text = _("Reset PanelZoom settings to default"),
-                callback = function()
-                    self:resetSettingsToDefault()
-                end,
-                separator = true,
-            })
-            
-            return menu_items
+-- The plugin's settings, inserted at the top of KOReader's Panel zoom menu
+function PanelZoomIntegration:settingsMenu()
+    local redetect = function() self:invalidatePanelCache() end
+    local function percentChoices(values)
+        local choices = {}
+        for _i, v in ipairs(values) do
+            table.insert(choices, { text = v == 0 and _("None") or string.format("%d%%", math.floor(v * 100 + 0.5)), value = v })
         end
-        
-        logger.info("DynamicPanelZoom: Integrated reading direction options into panel zoom menu")
+        return choices
     end
+
+    return {
+        {
+            text = _("Panel view"),
+            sub_item_table = {
+                self:radioEntry(_("Reading direction"), "reading_direction_override", {
+                    { text = _("Left to right"), value = "ltr" },
+                    { text = _("Right to left"), value = "rtl" },
+                }, redetect),
+                self:radioEntry(_("Next panel tap side"), "panelzoom_tap_forward_zone", {
+                    { text = _("Auto (from reading direction)"), short = _("Auto"), value = "auto" },
+                    { text = _("Left"), value = "left" },
+                    { text = _("Right"), value = "right" },
+                }),
+                self:toggleEntry(_("4-koma (read column by column)"), "yonkoma_mode_enabled", redetect,
+                    { separator = true }),
+                self:toggleEntry(_("Open comics in panel view"), "auto_start_panel_view"),
+                self:toggleEntry(_("Also open PDFs in panel view"), "auto_start_pdf", nil, {
+                    enabled_func = function() return self.auto_start_panel_view end,
+                    separator = true,
+                }),
+                self:toggleEntry(_("Show full page before first panel"), "display_full_page_before"),
+                self:toggleEntry(_("Show full page after last panel"), "display_full_page_after", nil, { separator = true }),
+                self:toggleEntry(_("Show \"Panel view on / off\" message"), "panel_view_message_enabled", nil,
+                    { separator = true }),
+                {
+                    text = _("How to use panel view"),
+                    -- After the menu has closed, so the guide is drawn over the page
+                    callback = function() UIManager:nextTick(function() self:showGuide() end) end,
+                },
+            },
+        },
+        {
+            text = _("Panel display"),
+            sub_item_table = {
+                self:toggleEntry(_("Show adjacent page content"), "show_adjacent_panels",
+                    function() self:refreshCurrentPanelIfActive() end, {
+                    help_text = _("Widens each panel to the shape of the screen, showing the page around it instead of empty space."),
+                }),
+                self:radioEntry(_("Padding around panel"), "standard_margin_percent",
+                    percentChoices({ 0.0, 0.02, 0.05, 0.10 })),
+                self:withHelpHint(self:radioEntry(_("Screen refresh"), "refresh_mode", {
+                    { text = _("Fast"), value = "ui",
+                      help_text = _("Fast (UI): fastest, no screen flash. May leave faint ghosting from the previous panel on some devices.") },
+                    { text = _("Less ghosting"), value = "flashui",
+                      help_text = _("Less ghosting (Flash UI): adds a quick full-screen flash before drawing the new panel, clearing most ghosting with only a small speed cost.") },
+                    { text = _("Full refresh"), value = "full",
+                      help_text = _("Full refresh (Full): the strongest screen clear. Removes ghosting completely but is the slowest option.") },
+                }, nil, { separator = true })),
+                self:helpHint(),
+            },
+        },
+        {
+            text = _("Gestures"),
+            sub_item_table = {
+                self:toggleEntry(_("Spread to zoom"), "zoom_spread_gesture_enabled"),
+                self:radioEntry(_("Hold to zoom padding"), "zoom_margin_percent",
+                    percentChoices({ 0.02, 0.05, 0.10, 0.20 })),
+                self:radioEntry(_("Hold to zoom start level"), "zoom_initial_scale", {
+                    { text = _("Fit to screen (1.0×)"), short = "1.0×", value = 1.0 },
+                    { text = "1.2×", value = 1.2 },
+                    { text = "1.5×", value = 1.5 },
+                    { text = "2.0×", value = 2.0 },
+                }, nil, { separator = true }),
+                self:toggleEntry(_("Rotate panel with two fingers"), "two_finger_rotation_enabled"),
+                self:radioEntry(_("Rotation direction"), "two_finger_rotation_direction", {
+                    { text = _("Clockwise"), value = "cw" },
+                    { text = _("Counter-clockwise"), value = "ccw" },
+                }, nil, {
+                    enabled_func = function() return self.two_finger_rotation_enabled end,
+                    separator = true,
+                }),
+                self:toggleEntry(_("Top-right tap shows progress"), "progress_tap_enabled"),
+                self:toggleEntry(_("Bottom-right tap opens quick menu"), "quick_menu_tap_enabled"),
+            },
+        },
+        {
+            text = _("Panel detection"),
+            sub_item_table_func = function() return GutterIntegration.menu(self) end,
+        },
+        {
+            text = _("Reset panel view settings"),
+            callback = function() self:resetSettingsToDefault() end,
+            separator = true,
+        },
+    }
 end
 
-function PanelZoomIntegration:setRefreshMode(refresh_mode)
-    self.refresh_mode = refresh_mode;
-end
-
-function PanelZoomIntegration:getRefreshModeFromSettings()
-    if self.refresh_type_full then
-        self:setRefreshMode("full")
-    elseif self.refresh_type_flash_ui then
-        self:setRefreshMode("flashui")
-    else
-        -- Default to "ui" (covers refresh_type_ui = true, or nothing set yet)
-        self:setRefreshMode("ui")
+-- Put the plugin's settings at the top of KOReader's Panel zoom menu
+function PanelZoomIntegration:setupPanelZoomMenuIntegration()
+    if self._original_genPanelZoomMenu or not (self.ui.highlight and self.ui.highlight.genPanelZoomMenu) then
+        return
     end
+    self._original_genPanelZoomMenu = self.ui.highlight.genPanelZoomMenu
+    self.ui.highlight.genPanelZoomMenu = function()
+        local menu_items = self._original_genPanelZoomMenu(self.ui.highlight)
+        for i, item in ipairs(self:settingsMenu()) do
+            table.insert(menu_items, i, item)
+        end
+        return menu_items
+    end
+    logger.info("DynamicPanelZoom: Integrated settings into panel zoom menu")
 end
 
 function PanelZoomIntegration:showProgressTooltip()

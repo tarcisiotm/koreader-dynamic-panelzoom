@@ -76,8 +76,8 @@ local GutterPanelDetector = {
     cut_tolerance = 4,      -- pieces tiling a leaf with straight cuts may overlap this many px
     cut_gap_slope = 0.02,   -- the gutter line of a first cut may tilt up to this slope
     touch_share = 0.9,      -- pieces whose boxes touch (no gap) along this much of their edge merge...
-    touch_frame = 0.8,      -- ...unless the lines beside that edge are drawn frames this full
-    cut_span = 0.85,        -- ...and each side of a cut must span this much of the region
+    touch_frame = 0.7,      -- ...unless the lines beside that edge are drawn frames this full
+    cut_span = 0.78,        -- ...and each side of a cut must span this much of the region
     cut_gap_fill = 0.1,     -- a first cut whose sides are merged must follow a line at most this full
     cut_nested_frame = 0.75, -- a nested cut whose sides are too narrow is still taken when the gutter
                             -- has drawn lines this full on both sides (0 = off)
@@ -86,6 +86,9 @@ local GutterPanelDetector = {
     cut_lid_side = 0.5,     -- ...unless a side of the gap has a drawn line this long (a panel frame)
     cut_nested_edge = 0.6,  -- a nested cut through a blank run needs a drawn line this full on at
                             -- least one side (else it is white space inside one panel; 0 = off)
+    cut_top_edge = 0.3,     -- likewise for a first cut (white sky between two figures; 0 = off)
+    loose_edge = 0.4,       -- a framed piece beside the unframed area across a blank run with no
+                            -- drawn line this full on either side joins it (0 = off)
     unframed_merge = 0.35,  -- looser XY-cuts skip blank lines whose facing edges are both drawn less
                             -- than this (inside a frameless area, not between panels; 0 = off)
     merge_overlap = 0.15,   -- leaf pieces whose boxes overlap this much of the smaller are merged
@@ -99,9 +102,16 @@ local GutterPanelDetector = {
     slant_min = 0.02,       -- ...from this slope (flatter gutters are left to the straight cuts)
     slant_step = 0.01,      -- slope search step
     slant_fill = 0.1,       -- a slanted gutter line may be at most this full (art crossing it)
-    slant_frame = 0.3,      -- lines beside a slanted gutter must be at least this full (drawn frames)
+    slant_frame = 0.5,      -- lines beside a slanted gutter must be at least this full (drawn frames)
     slant_sample = 4,       -- count every Nth pixel along a slanted line (speed)
     slant_min_gutter = 0.08,-- regions with less gutter than this inside are closed panels: not tried
+    slant_absorb = 8,       -- slanted-cut pieces narrower than this many lines (slivers at the region's
+                            -- edge) join their neighbour (0 = off)...
+    slant_absorb_frame = 0.8, -- ...and the cut then needs drawn frame lines this full on both sides
+    leaf_thin = true,       -- the leaf split's pieces are cut along a straight gutter only one line
+                            -- wide (thin at the analysis size) with frame lines along both sides
+    leaf_thin_fill = 0.2,   -- ...which may be this full (art crossing it)...
+    leaf_thin_frame = 0.9,  -- ...if the lines on both sides are at least this full
 }
 GutterPanelDetector.__index = GutterPanelDetector
 
@@ -750,7 +760,8 @@ end
 -- for as in the straight cut. A cut is accepted only if all pieces are panel-sized and the lines
 -- beside each gutter are drawn (frame lines). Each piece continues as a band: a copy of the mask
 -- holding only that piece's pixels. Returns true if it cut.
-function GutterPanelDetector:_slantedCut(mask, w, h, x0, y0, x1, y1, leaves, depth, gap_y, gap_x, min_w, min_h)
+-- only_straight: try just a straight gutter one line wide (the last resort for a piece, leaf_thin).
+function GutterPanelDetector:_slantedCut(mask, w, h, x0, y0, x1, y1, leaves, depth, gap_y, gap_x, min_w, min_h, only_straight)
     local rw, rh = x1 - x0, y1 - y0
     local floor = math.floor
 
@@ -770,9 +781,13 @@ function GutterPanelDetector:_slantedCut(mask, w, h, x0, y0, x1, y1, leaves, dep
     local steps = floor(self.slant_max / self.slant_step + 0.5)
     -- slopes in order of size: -1, 1, -2, 2 ... (x slant_step), from slant_min
     local order = {}
-    for k = 1, steps do
-        if k * self.slant_step >= self.slant_min - 1e-9 then
-            order[#order + 1] = -k; order[#order + 1] = k
+    if only_straight then
+        order[1] = 0
+    else
+        for k = 1, steps do
+            if k * self.slant_step >= self.slant_min - 1e-9 then
+                order[#order + 1] = -k; order[#order + 1] = k
+            end
         end
     end
     local sample = self.slant_sample
@@ -825,9 +840,23 @@ function GutterPanelDetector:_slantedCut(mask, w, h, x0, y0, x1, y1, leaves, dep
             end
             -- Normal gutter thickness first, then a one-line gap (thin gutters lose a line to
             -- the slope rounding); the frame test below keeps that safe
+            -- (a straight one only one line wide: wider ones were tried by the straight cuts; its
+            -- second try allows more art across the gutter, between almost solid frame lines)
             local segs, ok
-            for _, gp in ipairs({ gap, 1 }) do
-                segs = findSegments(prof, count, length, self.slant_fill, gp)
+            for try, gp in ipairs(k == 0 and { 1, 1 } or { gap, 1 }) do
+                local art = k == 0 and try == 2
+                segs = findSegments(prof, count, length, art and self.leaf_thin_fill or self.slant_fill, gp)
+                -- Slivers at the region's edge (bleed, a frame line's ragged end) join their
+                -- neighbour; the cut then needs strong frame lines on both sides
+                local frame = art and self.leaf_thin_frame or self.slant_frame
+                if self.slant_absorb > 0 and #segs > 1 then
+                    local n0 = #segs
+                    segs = absorbSmall(segs, self.slant_absorb, math.max(gp, gap), prof, length,
+                        self.absorb_frame)
+                    if #segs ~= n0 then
+                        frame = math.max(frame, self.slant_absorb_frame)
+                    end
+                end
                 ok = #segs > 1
                 for _, s in ipairs(segs) do
                     if s[2] - s[1] < min_len then ok = false end
@@ -839,7 +868,7 @@ function GutterPanelDetector:_slantedCut(mask, w, h, x0, y0, x1, y1, leaves, dep
                         local left, right = 0, 0
                         for q = math.max(a[1], a[2] - 3), a[2] - 1 do left = math.max(left, prof[q]) end
                         for q = b[1], math.min(b[2], b[1] + 3) - 1 do right = math.max(right, prof[q]) end
-                        if math.min(left, right) < self.slant_frame * length then ok = false end
+                        if math.min(left, right) < frame * length then ok = false end
                     end
                 end
                 -- A frame drawn along the region's edge across the gap: one panel (same rules as
@@ -1035,7 +1064,7 @@ function GutterPanelDetector:_splitLeaf(mask, w, h, leaf, min_w, min_h)
         comps = cut_boxes
         tiled = true
     else
-        tiled = self:_tilesWithCuts(comps, leaf)
+        tiled = self:_tilesWithCuts(comps, leaf, mask, w)
     end
 
     -- Unframed pieces (art of one panel that broke apart, e.g. a splash page or a panel whose
@@ -1065,7 +1094,22 @@ function GutterPanelDetector:_splitLeaf(mask, w, h, leaf, min_w, min_h)
                 local ix = math.min(c[3], rb[3]) - math.max(c[1], rb[1])
                 local iy = math.min(c[4], rb[4]) - math.max(c[2], rb[2])
                 local area = (c[3] - c[1]) * (c[4] - c[2])
-                if ix > 0 and iy > 0 and (self.frame_absorb_touch or ix * iy > self.frame_absorb * area) then
+                local beside = false
+                if not (ix > 0 and iy > 0) and self.loose_edge > 0 then
+                    -- Beside the unframed area across a blank run with no drawn line on either
+                    -- side (white sky, not a gutter): part of the same panel
+                    local axis
+                    if c[1] >= rb[3] or c[3] <= rb[1] then axis = 1
+                    elseif c[2] >= rb[4] or c[4] <= rb[2] then axis = 2 end
+                    if axis then
+                        local lo_, hi_ = rb, c
+                        if rb[axis] > c[axis] then lo_, hi_ = c, rb end
+                        local ext = axis == 1 and (leaf[4] - leaf[2]) or (leaf[3] - leaf[1])
+                        beside = self:_unframedBlank(mask, w, leaf, axis, lo_[axis + 2], hi_[axis], ext,
+                            self.loose_edge)
+                    end
+                end
+                if beside or (ix > 0 and iy > 0 and (self.frame_absorb_touch or ix * iy > self.frame_absorb * area)) then
                     rb = { math.min(rb[1], c[1]), math.min(rb[2], c[2]), math.max(rb[3], c[3]), math.max(rb[4], c[4]) }
                     changed = true
                 else
@@ -1191,6 +1235,44 @@ function GutterPanelDetector:_gutterEdges(mask, w, region, axis, first_end, seco
     return f_lo / ext, f_hi / ext
 end
 
+-- True if the cut between the two sides runs through a blank run with no drawn line `edge` full
+-- on either side: white space inside one frameless panel, not a gutter.
+function GutterPanelDetector:_unframedBlank(mask, w, region, axis, first_end, second_start, ext, edge)
+    local f_lo, f_hi = self:_gutterEdges(mask, w, region, axis, first_end, second_start, ext)
+    return f_lo ~= nil and math.max(f_lo, f_hi) < edge
+end
+
+-- True if some line between the two sides (from just before the gap to its end, inside
+-- `region`) is at most cut_gap_fill full: the cut follows a gutter. Lines may tilt slightly
+-- (cut_gap_slope) so a tilted gutter is still found.
+function GutterPanelDetector:_cutFollowsGutter(mask, w, region, axis, first_end, second_start, ext)
+    local rx0, ry0, rx1, ry1 = region[1], region[2], region[3], region[4]
+    local lo, hi = math.min(first_end, second_start), math.max(first_end, second_start)
+    local a_lo, a_hi = axis == 1 and rx0 or ry0, axis == 1 and rx1 or ry1  -- across the cut
+    local b_lo, b_hi = axis == 1 and ry0 or rx0, axis == 1 and ry1 or rx1  -- along it
+    local from = math.max(lo - 1, a_lo)
+    local to = math.min(hi, a_hi - 1)
+    local mid = (b_hi - b_lo - 1) / 2
+    local steps = math.floor(self.cut_gap_slope / 0.005 + 0.5)
+    local floor = math.floor
+    local best = math.huge
+    for k = -steps, steps do
+        local slope = k * 0.005
+        for line = from, to do
+            local fill = 0
+            for t = b_lo, b_hi - 1 do
+                local c = line + floor(slope * (t - b_lo - mid) + 0.5)
+                if c >= a_lo and c < a_hi then
+                    local idx = axis == 1 and (t * w + c) or (c * w + t)
+                    if mask[idx] == 1 then fill = fill + 1 end
+                end
+            end
+            if fill < best then best = fill end
+        end
+    end
+    return best <= self.cut_gap_fill * ext
+end
+
 -- True if the blank run between the two sides has drawn lines at least cut_nested_frame full
 -- along both of its sides: panel borders.
 function GutterPanelDetector:_gutterFramed(mask, w, region, axis, first_end, second_start, ext)
@@ -1255,35 +1337,16 @@ function GutterPanelDetector:_cutAndMerge(comps, region, mask, w, top)
                     -- frameless panel (sky, speed lines), not a gutter between two panels
                     local f_lo, f_hi = self:_gutterEdges(mask, w, region, axis, first_end, second_start, ext)
                     if f_lo and math.max(f_lo, f_hi) < self.cut_nested_edge then ok = false end
+                elseif ok and top and self.cut_top_edge > 0 then
+                    -- A first cut through a blank run with no drawn line on either side
+                    if self:_unframedBlank(mask, w, region, axis, first_end, second_start, ext,
+                            self.cut_top_edge) then
+                        ok = false
+                    end
                 end
             end
             if ok and top then
-                -- The emptiest line from just before the gap to its end, inside the region;
-                -- lines may tilt slightly (cut_gap_slope) so a tilted gutter is still found
-                local lo, hi = math.min(first_end, second_start), math.max(first_end, second_start)
-                local a_lo, a_hi = axis == 1 and rx0 or ry0, axis == 1 and rx1 or ry1  -- across the cut
-                local b_lo, b_hi = axis == 1 and ry0 or rx0, axis == 1 and ry1 or rx1  -- along it
-                local from = math.max(lo - 1, a_lo)
-                local to = math.min(hi, a_hi - 1)
-                local mid = (b_hi - b_lo - 1) / 2
-                local steps = math.floor(self.cut_gap_slope / 0.005 + 0.5)
-                local floor = math.floor
-                local best = math.huge
-                for k = -steps, steps do
-                    local slope = k * 0.005
-                    for line = from, to do
-                        local fill = 0
-                        for t = b_lo, b_hi - 1 do
-                            local c = line + floor(slope * (t - b_lo - mid) + 0.5)
-                            if c >= a_lo and c < a_hi then
-                                local idx = axis == 1 and (t * w + c) or (c * w + t)
-                                if mask[idx] == 1 then fill = fill + 1 end
-                            end
-                        end
-                        if fill < best then best = fill end
-                    end
-                end
-                ok = best <= self.cut_gap_fill * ext
+                ok = self:_cutFollowsGutter(mask, w, region, axis, first_end, second_start, ext)
             end
             if ok then
                 local cut = math.floor((first_end + second_start) / 2)
@@ -1310,8 +1373,10 @@ function GutterPanelDetector:_cutAndMerge(comps, region, mask, w, top)
 end
 
 -- True if the boxes can be split recursively by straight cuts crossing the whole region, with
--- each side of every cut spanning at least `cut_span` of the region across the cut.
-function GutterPanelDetector:_tilesWithCuts(comps, region)
+-- each side of every cut spanning at least `cut_span` of the region across the cut. With `mask`
+-- (the first call), the first cut must follow a gutter and may not run through white space
+-- (cut_top_edge): pieces that only came apart in the erosion are not two panels.
+function GutterPanelDetector:_tilesWithCuts(comps, region, mask, w)
     if #comps == 1 then return true end
     -- axis 1 = cut across x (left | right), axis 2 = cut across y (top | bottom)
     for axis = 1, 2 do
@@ -1341,7 +1406,15 @@ function GutterPanelDetector:_tilesWithCuts(comps, region)
                     end
                     return hi - lo >= self.cut_span * ext
                 end
-                if spans(first) and spans(second) then
+                local ok = spans(first) and spans(second)
+                if ok and mask then
+                    ok = self:_cutFollowsGutter(mask, w, region, axis, first_end, second_start, ext)
+                    if ok and self.cut_top_edge > 0 then
+                        ok = not self:_unframedBlank(mask, w, region, axis, first_end, second_start,
+                            ext, self.cut_top_edge)
+                    end
+                end
+                if ok then
                     local cut = math.floor((first_end + second_start) / 2)
                     local r1 = { region[1], region[2], region[3], region[4] }
                     local r2 = { region[1], region[2], region[3], region[4] }
@@ -1704,21 +1777,37 @@ function GutterPanelDetector:detect(document, pageno)
     self._black = black
     self._dark = dark  -- drawn pixels: only a drawn line across a gap counts as a lid (cut_lid)
     self:_xyCut(mask, w, h, 0, 0, w, h, leaves, 0)
-    self._black, black = nil, nil
-    self._dark, dark = nil, nil
     info.leaves = #leaves
     lap("xycut")
 
     local min_w = math.max(4, math.floor(w * self.min_panel_side))
     local min_h = math.max(4, math.floor(h * self.min_panel_side))
+    local gap_y = math.max(2, math.floor(h * self.min_gap + 0.5))
+    local gap_x = math.max(2, math.floor(w * self.min_gap + 0.5))
     local pixel_boxes = {}
     self._unframed_merges = 0
     for _, leaf in ipairs(leaves) do
         -- leaf[5]: the mask the leaf was found in (a band of it after a slanted cut)
-        for _, box in ipairs(self:_splitLeaf(leaf[5] or mask, w, h, leaf, min_w, min_h)) do
-            table.insert(pixel_boxes, box)
+        local lmask = leaf[5] or mask
+        local parts = self:_splitLeaf(lmask, w, h, leaf, min_w, min_h)
+        for _, part in ipairs(parts) do
+            -- A straight gutter only one line wide with frame lines along both sides still splits
+            -- a piece (uses _dark and _black, so they are cleared after this loop)
+            local sub = {}
+            if self.leaf_thin and self:_slantedCut(lmask, w, h, part[1], part[2], part[3], part[4],
+                    sub, 0, gap_y, gap_x, min_w, min_h, true) then
+                for _, l2 in ipairs(sub) do
+                    for _, box in ipairs(self:_splitLeaf(l2[5] or lmask, w, h, l2, min_w, min_h)) do
+                        table.insert(pixel_boxes, box)
+                    end
+                end
+            else
+                table.insert(pixel_boxes, part)
+            end
         end
     end
+    self._black, black = nil, nil
+    self._dark, dark = nil, nil
     info.unframed_merges = self._unframed_merges
     lap("split")
 
