@@ -15,6 +15,7 @@ local DataStorage = require("datastorage")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Event = require("ui/event")
 local Blitbuffer = require("ffi/blitbuffer")
+local ffiUtil = require("ffi/util")
 local GutterIntegration = require("gutter_integration")
 
 local USER_SETTINGS = {
@@ -41,6 +42,7 @@ local USER_SETTINGS = {
     gutter_fallback_enabled = true, -- Try the classic detector when the gutter detector finds 1 panel or fewer
     auto_start_panel_view = false, -- Open comic files (cbz, cbr, cb7, cbt) straight into panel view
     auto_start_pdf = false, -- ...and PDFs too (only while auto_start_panel_view is on)
+    panel_view_message_enabled = true, -- Show "Panel view on / off" when panel view opens or closes
 }
 
 local PanelZoomIntegration = WidgetContainer:extend{
@@ -172,8 +174,9 @@ function PanelZoomIntegration:init()
             UIManager:unschedule(self._auto_start_fn)
             self._auto_start_fn = nil
         end
+        self:_cancelPrepareNextPage()
     end
-    
+
     -- Page change handler: event-driven panel transitions
     -- KOReader dispatches PageUpdate as: handler(self, new_page_no, orig_mode)
     -- When _is_changing_page is true, the event was triggered by our changePage()
@@ -227,9 +230,11 @@ end
 
 -- Quick tooltip when panel view opens or closes
 function PanelZoomIntegration:showPanelViewTooltip(on)
+    if not self.panel_view_message_enabled then return end
     UIManager:show(InfoMessage:new{
         text = on and _("Panel view on") or _("Panel view off"),
         timeout = 1,
+        toast = true, -- a tap closes it and still reaches the panel or page below
     })
 end
 
@@ -725,6 +730,7 @@ end
 function PanelZoomIntegration:preloadNextPanel()
     -- Clean up any existing preloaded image
     self:cleanupPreloadedImage()
+    if not self._current_imgviewer then return end -- closed before this ran
     
     local reading_dir = self:getEffectiveReadingDirection()
     local is_rtl = reading_dir == "rtl"
@@ -770,6 +776,56 @@ function PanelZoomIntegration:preloadNextPanel()
             end
         end
     end
+
+    self:_schedulePrepareNextPage()
+end
+
+-- Prepares the next page shortly after a panel is shown, so turning the page doesn't have to
+-- wait for panel detection. Every new panel restarts the wait.
+function PanelZoomIntegration:_schedulePrepareNextPage()
+    self:_cancelPrepareNextPage()
+    if not self._current_imgviewer then return end
+    self._prepare_page_fn = function()
+        self._prepare_page_fn = nil
+        if not self._current_imgviewer or self._spread_viewer or self._is_changing_page then return end
+        local ok, err = pcall(self._prepareNextPage, self)
+        if not ok then
+            logger.warn("DynamicPanelZoom: Could not prepare the next page: " .. tostring(err))
+        end
+    end
+    -- On the last panel the next tap turns the page, so get its first panel drawn soon
+    local on_last_panel = self.current_panel_index >= #self.current_panels
+    UIManager:scheduleIn(on_last_panel and 0.1 or 0.5, self._prepare_page_fn)
+end
+
+function PanelZoomIntegration:_cancelPrepareNextPage()
+    if self._prepare_page_fn then
+        UIManager:unschedule(self._prepare_page_fn)
+        self._prepare_page_fn = nil
+    end
+end
+
+-- Detects the next page's panels into the panel cache. On the last panel of the page (no next
+-- panel to preload) it also renders the next page's first panel into KOReader's tile cache,
+-- where displayCurrentPanel finds it. No buffer is kept: an evicted tile is rendered again.
+function PanelZoomIntegration:_prepareNextPage()
+    local document = self.ui.document
+    if not document then return end
+    local page = self:getSafePageNumber()
+    local next_page = document.getNextPage and document:getNextPage(page) or page + 1
+    if next_page <= page or next_page > document:getPageCount() then return end
+
+    local panels = self:_panelsForPage(next_page)
+
+    if self.current_panel_index < #self.current_panels then return end
+    -- A page turn goes back to portrait, so a render for a rotated screen would not be used
+    if Screen:getRotationMode() ~= Screen.DEVICE_ROTATED_UPRIGHT then return end
+    local dim = document:getNativePageDimensions(next_page)
+    if not (panels and panels[1] and dim) then return end
+    -- Same rect and scale as displayCurrentPanel. Not through drawPagePartWithSettings: it
+    -- applies contrast and invert to the cached tile in place, which would then happen twice.
+    local rect = self:panelToRect(panels[1], dim, self.standard_margin_percent or 0.0)
+    self:renderPageRegion(next_page, rect, self:_fitScale(rect))
 end
 
 -- Display preloaded panel instantly
@@ -780,6 +836,7 @@ function PanelZoomIntegration:displayPreloadedPanel()
     end
     
     logger.info("DynamicPanelZoom: Displaying preloaded panel instantly")
+    self:_cancelPrepareNextPage() -- it would delay drawing this panel; preloadNextPanel restarts it
     
     -- Update existing viewer with preloaded image using PanelViewer's method
     self._current_imgviewer:updateImage(self._preloaded_image)
@@ -851,6 +908,15 @@ function PanelZoomIntegration:renderPageRegion(pageno, rect, scale)
     return tile and tile.bb
 end
 
+-- Space kept free between a panel and each screen edge
+local SCREEN_PADDING = 5
+
+-- Scale (screen px per page unit) that fits `rect` on the screen, inside SCREEN_PADDING
+function PanelZoomIntegration:_fitScale(rect)
+    return math.min((Screen:getWidth() - SCREEN_PADDING * 2) / rect.w,
+                    (Screen:getHeight() - SCREEN_PADDING * 2) / rect.h)
+end
+
 -- Custom drawPagePart that applies document settings
 function PanelZoomIntegration:drawPagePartWithSettings(pageno, rect, panel_center, panel, dim, scale_override)
     -- 1. Document & Screen Settings
@@ -863,9 +929,7 @@ function PanelZoomIntegration:drawPagePartWithSettings(pageno, rect, panel_cente
     local screen_h = Screen:getHeight()
 
     -- 2. DEFINE ABSOLUTE LIMIT SAFE ZONE
-    local padding = 5
-    local safe_w = screen_w - (padding * 2)
-    local safe_h = screen_h - (padding * 2)
+    local padding = SCREEN_PADDING
 
     -- 3. CALCULATE SCALE (Must fit inside Safe Zone)
     local final_scale = 1.0
@@ -873,9 +937,7 @@ function PanelZoomIntegration:drawPagePartWithSettings(pageno, rect, panel_cente
         final_scale = scale_override
         logger.info(string.format("DynamicPanelZoom: Using override scale %.4f", final_scale))
     else
-        local scale_w = safe_w / rect.w
-        local scale_h = safe_h / rect.h
-        final_scale = math.min(scale_w, scale_h)
+        final_scale = self:_fitScale(rect)
     end
 
     -- Calculate final display dimensions
@@ -959,8 +1021,9 @@ function PanelZoomIntegration:applyDocumentSettings(image)
     return true
 end
 
--- Clean up preloaded image to prevent memory leaks
+-- Clean up preloaded image to prevent memory leaks, and drop any pending next-page work
 function PanelZoomIntegration:cleanupPreloadedImage()
+    self:_cancelPrepareNextPage()
     if self._preloaded_image then
         logger.info("DynamicPanelZoom: Cleaning up preloaded image")
         self._preloaded_image = nil
@@ -977,6 +1040,11 @@ function PanelZoomIntegration:_panelView(rect, image, pos)
              sx = pos.x, sy = pos.y, scale = image:getWidth() / rect.w }
 end
 
+local function nowMs()
+    local sec, usec = ffiUtil.gettime()
+    return sec * 1000 + usec / 1000
+end
+
 -- `start_at_first`: open the new page on its first panel even when moving backward (Go to page)
 function PanelZoomIntegration:changePage(diff, start_at_first)
     -- DO NOT close the current panel viewer immediately. 
@@ -988,6 +1056,7 @@ function PanelZoomIntegration:changePage(diff, start_at_first)
     self:cleanupPreloadedImage()
 
     -- Save current state for the event-driven flow
+    self._page_change_started_ms = nowMs()
     self._is_changing_page = true
     self._page_change_diff = diff
     self._page_change_start_first = start_at_first and true or false
@@ -1062,13 +1131,17 @@ function PanelZoomIntegration:_onPageChangeComplete(new_page_no)
         logger.info(string.format("DynamicPanelZoom: Page change complete - page %d (diff: %d)", new_page, diff))
         self.last_page_seen = new_page
 
-        self:importToggleZoomPanels()
+        local panels_ready = self:importToggleZoomPanels()
 
         if #self.current_panels > 0 then
             -- Moving Forward (diff > 0): Start at first panel of new page.
             -- Moving Backward (diff < 0): Start at last panel of previous page.
             self.current_panel_index = (diff > 0 or self._page_change_start_first) and 1 or #self.current_panels
             self:displayCurrentPanel()
+            if self._page_change_started_ms then
+                logger.info(string.format("DynamicPanelZoom: page turn took %.0f ms (panels ready: %s)",
+                    nowMs() - self._page_change_started_ms, panels_ready and "yes" or "no"))
+            end
         else
             UIManager:show(InfoMessage:new{ text = _("DynamicPanelZoom: No panels available after page change, closing viewer"), timeout = 1 })
             self:closeViewer()
@@ -1076,6 +1149,7 @@ function PanelZoomIntegration:_onPageChangeComplete(new_page_no)
 
         self._is_changing_page = false
         self._page_change_diff = nil
+        self._page_change_started_ms = nil
         self._page_change_start_first = false
 
         -- Leaving Continuous Reading Mode on another page: the new panel is ready, uncover it
@@ -1164,11 +1238,22 @@ function PanelZoomIntegration:onIntegratedPanelZoom(arg, ges)
     return false
 end
 
+-- Loads the current page's panels into current_panels. Returns true if they were already cached.
 function PanelZoomIntegration:importToggleZoomPanels()
+    local page_idx = self:getSafePageNumber()
+    local panels, was_cached = self:_panelsForPage(page_idx)
+    if not panels then return end
+    self.current_panels = panels
+    self:maybeShowPanelDebugOverlay(page_idx)
+    return was_cached
+end
+
+-- Panels of any page, on screen or not: from the cache, or detected and then cached.
+-- Returns the panel list and whether it came from the cache.
+function PanelZoomIntegration:_panelsForPage(page_idx)
     local doc_path = self.ui.document.file
     if not doc_path then return end
-    
-    local page_idx = self:getSafePageNumber()
+
     local reading_dir = self:getEffectiveReadingDirection()
     -- The cache key includes the reading direction and every setting that changes detection,
     -- so a cached layout is never reused for different settings.
@@ -1180,37 +1265,36 @@ function PanelZoomIntegration:importToggleZoomPanels()
     -- Check if we already have panels for this page cached in memory for these settings
     if self._panel_cache[doc_path][cache_key][page_idx] then
         logger.info(string.format("DynamicPanelZoom: Using cached %s panels for page %d", reading_dir, page_idx))
-        self.current_panels = self._panel_cache[doc_path][cache_key][page_idx]
-        self:maybeShowPanelDebugOverlay(page_idx)
-        return
+        return self._panel_cache[doc_path][cache_key][page_idx], true
     end
     
     logger.info(string.format("DynamicPanelZoom: Analyzing page %d for %s panels dynamically", page_idx, reading_dir))
     self._last_detection_info = nil
+    local panels
     if self.panel_detector == "gutter" then
-        self.current_panels = self:analyzePageForPanelsGutter(page_idx)
+        panels = self:analyzePageForPanelsGutter(page_idx)
     else
-        self.current_panels = self:analyzePageForPanels(page_idx)
+        panels = self:analyzePageForPanels(page_idx)
     end
 
-    if #self.current_panels > 0 then
-        logger.info(string.format("DynamicPanelZoom: SUCCESS! Detected %d panels for page %d (%s)", #self.current_panels, page_idx, reading_dir))
+    if #panels > 0 then
+        logger.info(string.format("DynamicPanelZoom: SUCCESS! Detected %d panels for page %d (%s)", #panels, page_idx, reading_dir))
     else
         -- No panels detected: treat the whole page as a single panel so the viewer stays open
         logger.warn(string.format("DynamicPanelZoom: No panels detected on page %d, using full page as panel", page_idx))
-        self.current_panels = { { x = 0, y = 0, w = 1, h = 1 } }
+        panels = { { x = 0, y = 0, w = 1, h = 1 } }
     end
 
     -- Cache it for this document and page and direction
-    self._panel_cache[doc_path][cache_key][page_idx] = self.current_panels
+    self._panel_cache[doc_path][cache_key][page_idx] = panels
     -- Keep the detection info with its panel list, so cached pages can show it too.
     -- Weak keys: entries vanish when the panel cache drops the list.
     self._detection_info_by_panels = self._detection_info_by_panels or setmetatable({}, { __mode = "k" })
     if self._last_detection_info then
-        self._detection_info_by_panels[self.current_panels] = self._last_detection_info
+        self._detection_info_by_panels[panels] = self._last_detection_info
     end
 
-    self:maybeShowPanelDebugOverlay(page_idx)
+    return panels, false
 end
 
 -- Shows the debug overlay for the current page's panels, whether they were just
@@ -1847,6 +1931,7 @@ end
 -- `panel_override`: show this panel instead of the current one (e.g. the full page)
 function PanelZoomIntegration:displayCurrentPanel(panel_override)
     logger.info("DynamicPanelZoom: displayCurrentPanel called")
+    self:_cancelPrepareNextPage()
     local panel = panel_override or self.current_panels[self.current_panel_index]
     -- Zoom gestures read this, so they zoom into what is actually on screen
     self._displayed_panel = panel_override
@@ -2341,7 +2426,8 @@ function PanelZoomIntegration:settingsMenu()
                     separator = true,
                 }),
                 self:toggleEntry(_("Show full page before first panel"), "display_full_page_before"),
-                self:toggleEntry(_("Show full page after last panel"), "display_full_page_after"),
+                self:toggleEntry(_("Show full page after last panel"), "display_full_page_after", nil, { separator = true }),
+                self:toggleEntry(_("Show \"Panel view on / off\" message"), "panel_view_message_enabled"),
             },
         },
         {
