@@ -74,7 +74,7 @@ Hold → `switchToZoomMode`; spread → `switchToZoomModeAtBox`, which maps the 
 
 **Menu**
 - `setupPanelZoomMenuIntegration`: wraps KOReader's `genPanelZoomMenu` and inserts `settingsMenu()` at its top. In order:
-  1. Panel view: direction, tap side, 4-koma, auto-start, full page before/after
+  1. Panel view: direction, tap side, 4-koma, auto-start, full page before/after, on/off message
   2. Panel display: adjacent content, padding, screen refresh
   3. Gestures: zoom, rotation, corner taps
   4. Panel detection: detector (with fallback), gutter tuning, developer options. Comes from `GutterIntegration.menu`.

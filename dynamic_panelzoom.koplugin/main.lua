@@ -42,6 +42,7 @@ local USER_SETTINGS = {
     gutter_fallback_enabled = true, -- Try the classic detector when the gutter detector finds 1 panel or fewer
     auto_start_panel_view = false, -- Open comic files (cbz, cbr, cb7, cbt) straight into panel view
     auto_start_pdf = false, -- ...and PDFs too (only while auto_start_panel_view is on)
+    panel_view_message_enabled = true, -- Show "Panel view on / off" when panel view opens or closes
 }
 
 local PanelZoomIntegration = WidgetContainer:extend{
@@ -229,6 +230,7 @@ end
 
 -- Quick tooltip when panel view opens or closes
 function PanelZoomIntegration:showPanelViewTooltip(on)
+    if not self.panel_view_message_enabled then return end
     UIManager:show(InfoMessage:new{
         text = on and _("Panel view on") or _("Panel view off"),
         timeout = 1,
@@ -2424,7 +2426,8 @@ function PanelZoomIntegration:settingsMenu()
                     separator = true,
                 }),
                 self:toggleEntry(_("Show full page before first panel"), "display_full_page_before"),
-                self:toggleEntry(_("Show full page after last panel"), "display_full_page_after"),
+                self:toggleEntry(_("Show full page after last panel"), "display_full_page_after", nil, { separator = true }),
+                self:toggleEntry(_("Show \"Panel view on / off\" message"), "panel_view_message_enabled"),
             },
         },
         {
